@@ -82,7 +82,18 @@ export default function App() {
       .getInvitationBundle()
       .then((data) => {
         if (!active) return;
-        setBundle(data);
+        setBundle((prev) => {
+          const sameElements =
+            JSON.stringify(prev.elements) === JSON.stringify(data.elements);
+          const sameStops =
+            JSON.stringify(prev.cameraStops) === JSON.stringify(data.cameraStops);
+          return {
+            settings: data.settings,
+            elements: sameElements ? prev.elements : data.elements,
+            cameraStops: sameStops ? prev.cameraStops : data.cameraStops,
+            wishes: data.wishes,
+          };
+        });
         setHasVerifiedData(true);
         setLoadError(null);
       })

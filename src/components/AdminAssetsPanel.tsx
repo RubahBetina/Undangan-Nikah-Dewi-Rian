@@ -30,6 +30,14 @@ interface AdminAssetsPanelProps {
     targetId: string,
     asset: MediaAsset,
   ) => Promise<void>;
+  onOptimizeCanvasAssets?: (
+    onProgress: (done: number, total: number, detail: string) => void,
+  ) => Promise<{
+    beforeBytes: number;
+    afterBytes: number;
+    optimizedFiles: number;
+    dedupedUrls: number;
+  }>;
 }
 
 const CATEGORIES: Array<{ value: AssetCategory | 'all'; label: string }> = [
@@ -49,6 +57,7 @@ export function AdminAssetsPanel({
   onAssetsChange,
   onAddToCanvas,
   onReplaceSlotAsset,
+  onOptimizeCanvasAssets,
 }: AdminAssetsPanelProps) {
   const [filterCat, setFilterCat] = useState<AssetCategory | 'all'>('all');
   const [search, setSearch] = useState('');
@@ -62,6 +71,8 @@ export function AdminAssetsPanel({
   const [slotFilter, setSlotFilter] = useState<'all' | number>('all');
   const [busySlotKey, setBusySlotKey] = useState<string | null>(null);
   const [pickerSlot, setPickerSlot] = useState<SlotTarget | null>(null);
+  const [optimizingAll, setOptimizingAll] = useState(false);
+  const [optimizeProgress, setOptimizeProgress] = useState<string | null>(null);
 
   const inputRef = useRef<HTMLInputElement | null>(null);
   const slotFileInputRef = useRef<HTMLInputElement | null>(null);
@@ -226,6 +237,43 @@ export function AdminAssetsPanel({
     return matchCat && matchSearch;
   });
 
+  const supabaseElementImageCount = new Set(
+    [
+      ...elements.map((e) => e.url),
+      settings?.gateImageUrl || '',
+      settings?.smokeImageUrl || '',
+    ].filter((u) => u.includes('/storage/v1/object/public/')),
+  ).size;
+
+  const handleRunBatchOptimize = async () => {
+    if (!onOptimizeCanvasAssets || optimizingAll) return;
+    setOptimizingAll(true);
+    setFeedback(null);
+    setOptimizeProgress('Memindai gambar undangan...');
+    try {
+      const res = await onOptimizeCanvasAssets((done, total, detail) => {
+        setOptimizeProgress(`${done}/${total} · ${detail}`);
+      });
+      const beforeMb = (res.beforeBytes / (1024 * 1024)).toFixed(2);
+      const afterMb = (res.afterBytes / (1024 * 1024)).toFixed(2);
+      setFeedback({
+        type: 'ok',
+        text:
+          res.optimizedFiles > 0 || res.dedupedUrls > 0
+            ? `Selesai! ${res.optimizedFiles} gambar diperkecil & ${res.dedupedUrls} duplikat disatukan (${beforeMb} MB → ${afterMb} MB, resolusi asli 100% utuh).`
+            : `Semua gambar kanvas sudah optimal (${beforeMb} MB).`,
+      });
+    } catch (err) {
+      setFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Gagal memperkecil gambar kanvas.',
+      });
+    } finally {
+      setOptimizingAll(false);
+      setOptimizeProgress(null);
+    }
+  };
+
   return (
     <div className="space-y-6">
       {/* Hidden input for 1-click slot upload & replace */}
@@ -236,6 +284,34 @@ export function AdminAssetsPanel({
         onChange={(e) => void handleSlotFileChange(e)}
         className="hidden"
       />
+
+      {/* Batch MB Compressor & Deduplicator for Supabase Uploads */}
+      {onOptimizeCanvasAssets && supabaseElementImageCount > 0 && (
+        <section className="rounded-2xl border border-[#DFD6D1] bg-white p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div>
+            <h2 className="font-display text-xl font-medium text-[#3A2D32]">
+              Percepat Loading Tamu (Kompres Ukuran MB Tanpa Turunkan Resolusi)
+            </h2>
+            <p className="text-xs text-[#6E5D63] mt-1 leading-relaxed">
+              Terdeteksi <strong>{supabaseElementImageCount} file gambar</strong> tersimpan di Supabase. Klik tombol di samping untuk memperkecil ukuran MB (WebP/JPEG ringan) dan menyatukan file ganda sambil menjaga 100% resolusi piksel aslinya.
+            </p>
+            {optimizeProgress && (
+              <p className="text-[11px] font-medium text-[#6B8E78] mt-1.5">
+                {optimizeProgress}
+              </p>
+            )}
+          </div>
+          <button
+            type="button"
+            disabled={optimizingAll}
+            onClick={() => void handleRunBatchOptimize()}
+            className="inline-flex items-center justify-center gap-2 rounded-xl bg-[#6B8E78] px-4 py-2.5 text-xs font-medium text-white hover:bg-[#5A7B67] disabled:opacity-60 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${optimizingAll ? 'animate-spin' : ''}`} />
+            <span>{optimizingAll ? 'Mengompres...' : 'Kompres Semua Gambar (MB)'}</span>
+          </button>
+        </section>
+      )}
 
       {/* Section 1: 1-Click Replace Existing Elements (Most intuitive entry point) */}
       {onReplaceSlotAsset && slots.length > 0 && (

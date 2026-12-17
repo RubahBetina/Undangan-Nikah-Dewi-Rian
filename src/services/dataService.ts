@@ -147,20 +147,31 @@ async function fetchSupabaseRestAnon<T>(pathWithQuery: string): Promise<T> {
 }
 
 /**
- * Downscales huge uploaded raster images (>1600px or >600KB) cleanly before storage upload,
- * preserving full alpha transparency via WebP so mobile guests load crisp images fast.
+ * Compresses raster images in MB (WebP alpha at 0.78 or smallest WebP/JPEG when opaque)
+ * while preserving original pixel dimensions (or capping extreme >1600px uploads).
  */
-async function optimizeImageForUpload(file: File): Promise<File> {
-  if (typeof window === 'undefined') return file;
-  const type = (file.type || '').toLowerCase();
+async function compressImageBlob(
+  blob: Blob,
+  fileName: string,
+  options?: { preserveResolution?: boolean; minSavingsRatio?: number },
+): Promise<{ file: File; changed: boolean }> {
+  const originalFile =
+    blob instanceof File
+      ? blob
+      : new File([blob], fileName, { type: blob.type || 'image/png' });
+
+  if (typeof window === 'undefined') return { file: originalFile, changed: false };
+  const type = (blob.type || '').toLowerCase();
   if (type === 'image/svg+xml' || type === 'image/gif' || !type.startsWith('image/')) {
-    return file;
+    return { file: originalFile, changed: false };
   }
-  const maxBytesBeforeCompress = 450 * 1024;
-  const maxDim = 1400;
+
+  const maxBytesBeforeCompress = 180 * 1024;
+  const maxDim = options?.preserveResolution ? Number.POSITIVE_INFINITY : 1600;
+  const minSavingsRatio = options?.minSavingsRatio ?? 0.96;
 
   try {
-    const objectUrl = URL.createObjectURL(file);
+    const objectUrl = URL.createObjectURL(blob);
     const img = await new Promise<HTMLImageElement>((resolve, reject) => {
       const el = new Image();
       el.onload = () => resolve(el);
@@ -171,40 +182,96 @@ async function optimizeImageForUpload(file: File): Promise<File> {
 
     const w = img.naturalWidth || 0;
     const h = img.naturalHeight || 0;
-    if (!w || !h) return file;
+    if (!w || !h) return { file: originalFile, changed: false };
 
-    const needsResize = Math.max(w, h) > maxDim;
-    const needsCompress = file.size > maxBytesBeforeCompress;
-    if (!needsResize && !needsCompress) return file;
+    const needsResize = Number.isFinite(maxDim) && Math.max(w, h) > maxDim;
+    const needsCompress = blob.size > maxBytesBeforeCompress;
+    if (!needsResize && !needsCompress) {
+      return { file: originalFile, changed: false };
+    }
 
-    const scale = Math.min(1, maxDim / Math.max(w, h));
+    const scale = needsResize ? Math.min(1, maxDim / Math.max(w, h)) : 1;
     const targetW = Math.max(2, Math.round(w * scale));
     const targetH = Math.max(2, Math.round(h * scale));
+
+    // Check quickly if image actually has transparent pixels
+    let hasTransparency = false;
+    if (type === 'image/png' || type === 'image/webp') {
+      const pw = Math.min(96, targetW);
+      const ph = Math.max(2, Math.round((pw * targetH) / targetW));
+      const probe = document.createElement('canvas');
+      probe.width = pw;
+      probe.height = ph;
+      const pctx = probe.getContext('2d', { willReadFrequently: true });
+      if (pctx) {
+        pctx.drawImage(img, 0, 0, pw, ph);
+        const pdata = pctx.getImageData(0, 0, pw, ph).data;
+        for (let i = 3; i < pdata.length; i += 4) {
+          if (pdata[i] < 248) {
+            hasTransparency = true;
+            break;
+          }
+        }
+      }
+      probe.width = 0;
+      probe.height = 0;
+    }
 
     const canvas = document.createElement('canvas');
     canvas.width = targetW;
     canvas.height = targetH;
     const ctx = canvas.getContext('2d');
-    if (!ctx) return file;
+    if (!ctx) return { file: originalFile, changed: false };
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = 'high';
     ctx.drawImage(img, 0, 0, targetW, targetH);
 
-    const isAlphaCandidate = type === 'image/png' || type === 'image/webp';
-    const targetMime = isAlphaCandidate ? 'image/webp' : 'image/jpeg';
-    const quality = isAlphaCandidate ? 0.93 : 0.9;
+    const candidates: Array<{ mime: string; ext: string; blob: Blob | null }> = [];
+    if (hasTransparency) {
+      const webpBlob = await new Promise<Blob | null>((resolve) =>
+        canvas.toBlob(resolve, 'image/webp', 0.78),
+      );
+      candidates.push({ mime: 'image/webp', ext: 'webp', blob: webpBlob });
+    } else {
+      const [webpBlob, jpegBlob] = await Promise.all([
+        new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/webp', 0.76)),
+        new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.76)),
+      ]);
+      candidates.push({ mime: 'image/webp', ext: 'webp', blob: webpBlob });
+      candidates.push({ mime: 'image/jpeg', ext: 'jpg', blob: jpegBlob });
+    }
 
-    const blob = await new Promise<Blob | null>((resolve) =>
-      canvas.toBlob(resolve, targetMime, quality),
-    );
-    if (!blob || blob.size >= file.size) return file;
+    canvas.width = 0;
+    canvas.height = 0;
 
-    const ext = targetMime === 'image/webp' ? 'webp' : 'jpg';
-    const baseName = file.name.replace(/\.[^.]+$/, '') || 'asset';
-    return new File([blob], `${baseName}.${ext}`, { type: targetMime });
+    let best: { mime: string; ext: string; blob: Blob } | null = null;
+    for (const cand of candidates) {
+      if (!cand.blob) continue;
+      if (!best || cand.blob.size < best.blob.size) {
+        best = { mime: cand.mime, ext: cand.ext, blob: cand.blob };
+      }
+    }
+
+    if (!best || best.blob.size >= blob.size * minSavingsRatio) {
+      return { file: originalFile, changed: false };
+    }
+
+    const baseName = fileName.replace(/\.[^.]+$/, '') || 'asset';
+    return {
+      file: new File([best.blob], `${baseName}.${best.ext}`, { type: best.mime }),
+      changed: true,
+    };
   } catch {
-    return file;
+    return { file: originalFile, changed: false };
   }
+}
+
+async function optimizeImageForUpload(file: File): Promise<File> {
+  const res = await compressImageBlob(file, file.name, {
+    preserveResolution: false,
+    minSavingsRatio: 0.95,
+  });
+  return res.file;
 }
 
 // Map DB snake_case <-> TypeScript camelCase for Supabase
@@ -1338,5 +1405,152 @@ export const dataService = {
       return;
     }
     await adminApiJson(`/api/admin/wishes/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  },
+
+  async optimizeExistingCanvasAssets(
+    elements: CanvasElement[],
+    cameraStops: CameraStop[],
+    settings: WeddingSettings,
+    onProgress?: (done: number, total: number, detail: string) => void,
+  ): Promise<{
+    elements: CanvasElement[];
+    settings: WeddingSettings;
+    beforeBytes: number;
+    afterBytes: number;
+    optimizedFiles: number;
+    dedupedUrls: number;
+  }> {
+    if (!supabase) {
+      throw new Error('Optimasi massal hanya diperlukan saat memakai penyimpanan Supabase.');
+    }
+
+    const isSupabaseAssetUrl = (u: string) =>
+      Boolean(u && u.includes('/storage/v1/object/public/'));
+
+    const allUrls = new Set<string>();
+    for (const el of elements) {
+      if (isSupabaseAssetUrl(el.url)) allUrls.add(el.url);
+    }
+    if (isSupabaseAssetUrl(settings.gateImageUrl)) allUrls.add(settings.gateImageUrl);
+    if (isSupabaseAssetUrl(settings.smokeImageUrl)) allUrls.add(settings.smokeImageUrl);
+
+    const uniqueUrls = Array.from(allUrls);
+    if (uniqueUrls.length === 0) {
+      return {
+        elements,
+        settings,
+        beforeBytes: 0,
+        afterBytes: 0,
+        optimizedFiles: 0,
+        dedupedUrls: 0,
+      };
+    }
+
+    const urlMap = new Map<string, string>();
+    const hashToOptimized = new Map<string, { url: string; size: number }>();
+    let beforeBytes = 0;
+    let afterBytes = 0;
+    let optimizedFiles = 0;
+    let dedupedUrls = 0;
+
+    for (let i = 0; i < uniqueUrls.length; i++) {
+      const oldUrl = uniqueUrls[i];
+      const shortName = oldUrl.split('/').pop() || `asset-${i + 1}`;
+      onProgress?.(i + 1, uniqueUrls.length, `Memeriksa ${shortName}...`);
+
+      try {
+        const res = await fetch(oldUrl, { mode: 'cors' });
+        if (!res.ok) continue;
+        const origBlob = await res.blob();
+        beforeBytes += origBlob.size;
+
+        let hashKey = `${origBlob.size}`;
+        if (typeof crypto !== 'undefined' && crypto.subtle) {
+          const buf = await origBlob.arrayBuffer();
+          const digest = await crypto.subtle.digest('SHA-256', buf);
+          hashKey = Array.from(new Uint8Array(digest))
+            .map((b) => b.toString(16).padStart(2, '0'))
+            .join('');
+        }
+
+        const existingSameContent = hashToOptimized.get(hashKey);
+        if (existingSameContent) {
+          urlMap.set(oldUrl, existingSameContent.url);
+          dedupedUrls += 1;
+          continue;
+        }
+
+        const { file: compressedFile, changed } = await compressImageBlob(
+          origBlob,
+          shortName,
+          { preserveResolution: true, minSavingsRatio: 0.85 },
+        );
+
+        if (!changed || compressedFile.size <= 0) {
+          hashToOptimized.set(hashKey, { url: oldUrl, size: origBlob.size });
+          afterBytes += origBlob.size;
+          continue;
+        }
+
+        const ext = compressedFile.name.split('.').pop()?.toLowerCase() || 'webp';
+        const storagePath = `elements/opt_${Date.now()}_${Math.random().toString(36).slice(2, 7)}.${ext}`;
+        const { error: uploadErr } = await supabase.storage
+          .from('wedding-assets')
+          .upload(storagePath, compressedFile, {
+            upsert: false,
+            cacheControl: '31536000',
+            contentType: compressedFile.type || undefined,
+          });
+
+        if (uploadErr) {
+          hashToOptimized.set(hashKey, { url: oldUrl, size: origBlob.size });
+          afterBytes += origBlob.size;
+          continue;
+        }
+
+        const { data: pubUrl } = supabase.storage
+          .from('wedding-assets')
+          .getPublicUrl(storagePath);
+
+        urlMap.set(oldUrl, pubUrl.publicUrl);
+        hashToOptimized.set(hashKey, { url: pubUrl.publicUrl, size: compressedFile.size });
+        afterBytes += compressedFile.size;
+        optimizedFiles += 1;
+      } catch {
+        // Keep existing URL safely if individual fetch fails
+      }
+    }
+
+    let nextElements = elements;
+    if (urlMap.size > 0) {
+      const mappedElements = elements.map((el) => {
+        const replacement = urlMap.get(el.url);
+        return replacement ? { ...el, url: replacement } : el;
+      });
+      const saved = await this.saveCanvas(mappedElements, cameraStops);
+      nextElements = saved.elements;
+    }
+
+    let nextSettings = settings;
+    const gateReplacement = urlMap.get(settings.gateImageUrl);
+    const smokeReplacement = urlMap.get(settings.smokeImageUrl);
+    if (gateReplacement || smokeReplacement) {
+      nextSettings = await this.patchSceneConfig(
+        {
+          ...(gateReplacement ? { gateImageUrl: gateReplacement } : {}),
+          ...(smokeReplacement ? { smokeImageUrl: smokeReplacement } : {}),
+        },
+        settings,
+      );
+    }
+
+    return {
+      elements: nextElements,
+      settings: nextSettings,
+      beforeBytes,
+      afterBytes,
+      optimizedFiles,
+      dedupedUrls,
+    };
   },
 };

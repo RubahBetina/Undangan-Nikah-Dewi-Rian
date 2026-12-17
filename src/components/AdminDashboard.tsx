@@ -315,6 +315,37 @@ export function AdminDashboard({
     }
   };
 
+  const handleOptimizeCanvasAssets = async (
+    onProgress: (done: number, total: number, detail: string) => void,
+  ) => {
+    if (bundleLoadError) {
+      throw new Error('Data server gagal dimuat. Klik "Muat Ulang Data" terlebih dahulu.');
+    }
+    setSaving(true);
+    try {
+      const res = await dataService.optimizeExistingCanvasAssets(
+        elements,
+        cameraStops,
+        bundle.settings,
+        onProgress,
+      );
+      setElements(res.elements);
+      onBundleChange({
+        ...bundle,
+        elements: res.elements,
+        settings: res.settings,
+      });
+      if (res.optimizedFiles > 0 || res.dedupedUrls > 0) {
+        const beforeMb = (res.beforeBytes / (1024 * 1024)).toFixed(2);
+        const afterMb = (res.afterBytes / (1024 * 1024)).toFixed(2);
+        showToast(`Gambar kanvas diperkecil: ${beforeMb} MB -> ${afterMb} MB.`);
+      }
+      return res;
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const handleUpdateRsvp = async (
     id: string,
     patch: Partial<
@@ -617,6 +648,7 @@ export function AdminDashboard({
                 onAssetsChange={setAssets}
                 onAddToCanvas={handleAddAssetToCanvas}
                 onReplaceSlotAsset={handleReplaceSlotAsset}
+                onOptimizeCanvasAssets={handleOptimizeCanvasAssets}
               />
             )}
 

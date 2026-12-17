@@ -230,10 +230,11 @@ function buildProcessedTexture(
   let probeCrop = { nx: 0, ny: 0, nw: 1, nh: 1 };
 
   if (removeWhiteBg || !centerWindow) {
+    let probe: HTMLCanvasElement | null = null;
     try {
       const pw = Math.min(128, naturalW);
       const ph = Math.max(2, Math.round((pw * naturalH) / Math.max(1, naturalW)));
-      const probe = document.createElement('canvas');
+      probe = document.createElement('canvas');
       probe.width = pw;
       probe.height = ph;
       const pctx = probe.getContext('2d', { willReadFrequently: true });
@@ -277,6 +278,11 @@ function buildProcessedTexture(
       }
     } catch {
       canReadPixels = false;
+    } finally {
+      if (probe) {
+        probe.width = 0;
+        probe.height = 0;
+      }
     }
   }
 
@@ -504,6 +510,11 @@ function buildProcessedTexture(
     }
   }
 
+  if (finalCanvas !== offscreen) {
+    offscreen.width = 0;
+    offscreen.height = 0;
+  }
+
   const texture = new THREE.CanvasTexture(finalCanvas);
   texture.colorSpace = THREE.SRGBColorSpace;
   texture.anisotropy = Math.min(16, maxAnisotropy);
@@ -683,6 +694,7 @@ export const MentalCanvas3D = forwardRef<MentalCanvas3DHandle, MentalCanvas3DPro
       maxAnisotropy: number;
       maxTexDim: number;
       isLowEndMobile: boolean;
+      disposed: boolean;
     } | null>(null);
 
     useImperativeHandle(ref, () => ({
@@ -1005,6 +1017,7 @@ export const MentalCanvas3D = forwardRef<MentalCanvas3DHandle, MentalCanvas3DPro
         maxAnisotropy,
         maxTexDim,
         isLowEndMobile,
+        disposed: false,
       };
 
       const handleWindowScroll = () => {
@@ -1411,6 +1424,9 @@ export const MentalCanvas3D = forwardRef<MentalCanvas3DHandle, MentalCanvas3DPro
 
       return () => {
         disposed = true;
+        if (threeStateRef.current) {
+          threeStateRef.current.disposed = true;
+        }
         cancelAnimationFrame(frameId);
         clearTimeout(frameId);
         window.removeEventListener('scroll', handleWindowScroll);
@@ -1489,8 +1505,8 @@ export const MentalCanvas3D = forwardRef<MentalCanvas3DHandle, MentalCanvas3DPro
         }
       });
 
-      let cancelled = false;
-      const timerIds: number[] = [];
+      let effectCancelled = false;
+      const pumpTimerIds: number[] = [];
       const isMobileViewport =
         typeof window !== 'undefined' && window.innerWidth < 768;
       const rawCapDim = Math.min(
@@ -1498,34 +1514,39 @@ export const MentalCanvas3D = forwardRef<MentalCanvas3DHandle, MentalCanvas3DPro
         st.maxTexDim || 2048,
       );
 
-      const loadImageAttempt = (el: CanvasElement): Promise<{ img: HTMLImageElement; forceRaw: boolean; revokeUrl?: string }> =>
+      const loadImageAttempt = (url: string): Promise<{ img: HTMLImageElement; forceRaw: boolean; revokeUrl?: string }> =>
         new Promise((resolve, reject) => {
           const img = new Image();
           img.crossOrigin = 'anonymous';
           img.decoding = 'async';
           let settled = false;
+          let abortTid = 0;
+          let decodeTid = 0;
           const finish = (res: { img: HTMLImageElement; forceRaw: boolean; revokeUrl?: string }) => {
             if (settled) return;
             settled = true;
             window.clearTimeout(timeoutTid);
+            if (abortTid) window.clearTimeout(abortTid);
+            if (decodeTid) window.clearTimeout(decodeTid);
             resolve(res);
           };
           const fail = (err: Error) => {
             if (settled) return;
             settled = true;
             window.clearTimeout(timeoutTid);
+            if (abortTid) window.clearTimeout(abortTid);
+            if (decodeTid) window.clearTimeout(decodeTid);
             reject(err);
           };
+          // Generous 45s timeout so large assets on slow 100-150 KB/s mobile connections never get killed mid-flight
           const timeoutTid = window.setTimeout(() => {
-            fail(new Error(`Timeout loading ${el.url}`));
-          }, 9000);
-          timerIds.push(timeoutTid);
+            fail(new Error(`Timeout loading ${url}`));
+          }, 45000);
 
           img.onload = () => {
             if (typeof img.decode === 'function') {
               const decodeTimeout = new Promise<void>((r) => {
-                const tid = window.setTimeout(r, 1200);
-                timerIds.push(tid);
+                decodeTid = window.setTimeout(r, 1500);
               });
               Promise.race([img.decode().catch(() => undefined), decodeTimeout]).finally(() =>
                 finish({ img, forceRaw: false }),
@@ -1536,10 +1557,9 @@ export const MentalCanvas3D = forwardRef<MentalCanvas3DHandle, MentalCanvas3DPro
           };
           img.onerror = () => {
             const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
-            const abortTid = window.setTimeout(() => ctrl?.abort(), 8000);
-            timerIds.push(abortTid);
+            abortTid = window.setTimeout(() => ctrl?.abort(), 35000);
             // Browser HTTP cache may hold a non-CORS copy from Admin; try CORS fetch to recover pixel access cleanly
-            fetch(el.url, { mode: 'cors', signal: ctrl?.signal })
+            fetch(url, { mode: 'cors', signal: ctrl?.signal })
               .then((res) => {
                 if (!res.ok) throw new Error(`HTTP ${res.status}`);
                 return res.blob();
@@ -1551,7 +1571,7 @@ export const MentalCanvas3D = forwardRef<MentalCanvas3DHandle, MentalCanvas3DPro
                 corsImg.onload = () => finish({ img: corsImg, forceRaw: false, revokeUrl: objUrl });
                 corsImg.onerror = () => {
                   URL.revokeObjectURL(objUrl);
-                  fail(new Error(`Failed decoding blob ${el.url}`));
+                  fail(new Error(`Failed decoding blob ${url}`));
                 };
                 corsImg.src = objUrl;
               })
@@ -1560,16 +1580,14 @@ export const MentalCanvas3D = forwardRef<MentalCanvas3DHandle, MentalCanvas3DPro
                 const fallbackImg = new Image();
                 fallbackImg.decoding = 'async';
                 fallbackImg.onload = () => finish({ img: fallbackImg, forceRaw: true });
-                fallbackImg.onerror = () => fail(new Error(`Failed loading ${el.url}`));
-                fallbackImg.src = el.url;
-              })
-              .finally(() => {
-                window.clearTimeout(abortTid);
+                fallbackImg.onerror = () => fail(new Error(`Failed loading ${url}`));
+                fallbackImg.src = url;
               });
           };
-          img.src = el.url;
+          img.src = url;
         });
 
+      // Lifecycle tied strictly to WebGL mount (`st.disposed`), NEVER canceled by `elements` prop refreshes
       const loadOrReuseTexture = (el: CanvasElement, cacheKey: string) => {
         const cached = st.textureCache.get(cacheKey);
         if (cached) return Promise.resolve(cached);
@@ -1579,28 +1597,27 @@ export const MentalCanvas3D = forwardRef<MentalCanvas3DHandle, MentalCanvas3DPro
 
         const promise = (async (): Promise<CachedTextureEntry> => {
           let lastErr: unknown;
-          for (let attempt = 0; attempt < 2; attempt++) {
-            if (cancelled || !threeStateRef.current) {
+          for (let attempt = 0; attempt < 3; attempt++) {
+            if (st.disposed) {
               throw new Error('disposed');
             }
             if (attempt > 0) {
               await new Promise<void>((res) => {
-                const tid = window.setTimeout(res, 650);
-                timerIds.push(tid);
+                window.setTimeout(res, 750 * attempt);
               });
-              if (cancelled || !threeStateRef.current) {
+              if (st.disposed) {
                 throw new Error('disposed');
               }
             }
             try {
-              const { img, forceRaw, revokeUrl } = await loadImageAttempt(el);
+              const { img, forceRaw, revokeUrl } = await loadImageAttempt(el.url);
               try {
                 // Brief yield if touch scroll just occurred so decode never drops frames
                 const msSinceScroll = performance.now() - lastScrollTsRef.current;
-                const deferMs = msSinceScroll < 100 ? 45 : 8;
+                const deferMs = msSinceScroll < 100 ? 40 : 6;
                 const entry = await new Promise<CachedTextureEntry>((resolve, reject) => {
-                  const tid = window.setTimeout(() => {
-                    if (cancelled || !threeStateRef.current) {
+                  window.setTimeout(() => {
+                    if (st.disposed) {
                       reject(new Error('disposed'));
                       return;
                     }
@@ -1642,12 +1659,18 @@ export const MentalCanvas3D = forwardRef<MentalCanvas3DHandle, MentalCanvas3DPro
                       reject(err);
                     }
                   }, deferMs);
-                  timerIds.push(tid);
                 });
-                st.textureCache.set(cacheKey, entry);
+                if (!st.disposed) {
+                  st.textureCache.set(cacheKey, entry);
+                } else {
+                  entry.texture.dispose();
+                }
                 return entry;
               } finally {
-                if (revokeUrl) URL.revokeObjectURL(revokeUrl);
+                if (revokeUrl) {
+                  // Delay blob revocation slightly so direct THREE.Texture(img) finishes GPU upload first
+                  window.setTimeout(() => URL.revokeObjectURL(revokeUrl), 2500);
+                }
               }
             } catch (err) {
               lastErr = err;
@@ -1723,17 +1746,18 @@ export const MentalCanvas3D = forwardRef<MentalCanvas3DHandle, MentalCanvas3DPro
       };
 
       const maxWorkers = isMobileViewport ? 3 : 4;
+      const expressMaxWorkers = isMobileViewport ? 5 : 6;
       let activeWorkers = 0;
       let pumpScheduled = false;
 
       const schedulePump = (delayMs = 16) => {
-        if (cancelled || pumpScheduled) return;
+        if (effectCancelled || st.disposed || pumpScheduled) return;
         pumpScheduled = true;
         const tid = window.setTimeout(() => {
           pumpScheduled = false;
           pumpQueue();
         }, delayMs);
-        timerIds.push(tid);
+        pumpTimerIds.push(tid);
       };
 
       const attachTextureToMesh = (item: PendingLoadItem, entry: CachedTextureEntry) => {
@@ -1747,9 +1771,9 @@ export const MentalCanvas3D = forwardRef<MentalCanvas3DHandle, MentalCanvas3DPro
       };
 
       const pumpQueue = (): void => {
-        if (cancelled || !threeStateRef.current) return;
+        if (effectCancelled || st.disposed) return;
 
-        // Always attach any item whose texture was ALREADY cached by an earlier scene (instant, 0 workers used!)
+        // 1. Instantly attach any item whose texture is already cached (0 worker slots used)
         for (let i = 0; i < pendingLoads.length; i++) {
           const item = pendingLoads[i];
           if (item.started) continue;
@@ -1775,7 +1799,7 @@ export const MentalCanvas3D = forwardRef<MentalCanvas3DHandle, MentalCanvas3DPro
           ? unstarted.filter((item) => item.el.chapterIndex === 0)
           : unstarted;
 
-        // Dynamically prioritize active chapter -> next/prev chapter -> remaining chapters (backdrop & couple first!)
+        // Prioritize active chapter -> forward next chapter -> previous chapters (couple & backdrop first!)
         candidates.sort((a, b) => {
           const da = Math.abs(a.el.chapterIndex - curChap);
           const db = Math.abs(b.el.chapterIndex - curChap);
@@ -1789,33 +1813,57 @@ export const MentalCanvas3D = forwardRef<MentalCanvas3DHandle, MentalCanvas3DPro
           return a.el.sortOrder - b.el.sortOrder;
         });
 
-        // While reading the cover gate after Scene 1 finished, warm Scenes 2-6 1 at a time gently; otherwise full bounded concurrency
-        const allowedWorkers = isGuestBeforeGate && !scene1Pending ? 1 : maxWorkers;
+        // Deduplicate by cacheKey so sibling elements sharing the same URL consume 1 worker slot total
+        const uniqueTasks: Array<{ representative: PendingLoadItem; cacheKey: string; minDa: number }> = [];
+        const seenKeys = new Set<string>();
+        for (let i = 0; i < candidates.length; i++) {
+          const c = candidates[i];
+          if (seenKeys.has(c.cacheKey)) continue;
+          seenKeys.add(c.cacheKey);
+          uniqueTasks.push({
+            representative: c,
+            cacheKey: c.cacheKey,
+            minDa: Math.abs(c.el.chapterIndex - curChap),
+          });
+        }
 
-        while (activeWorkers < allowedWorkers && candidates.length > 0) {
-          const next = candidates.shift()!;
-          next.started = true;
+        const allowedBase = isGuestBeforeGate && !scene1Pending ? 1 : maxWorkers;
+        const allowedExpress = isGuestBeforeGate ? allowedBase : expressMaxWorkers;
+
+        for (let tIdx = 0; tIdx < uniqueTasks.length; tIdx++) {
+          const task = uniqueTasks[tIdx];
+          const isCurrentSceneTask = task.minDa === 0;
+          const cap = isCurrentSceneTask ? allowedExpress : allowedBase;
+          if (activeWorkers >= cap) {
+            if (!isCurrentSceneTask) break;
+            continue;
+          }
+
+          // Mark ALL pending items sharing this cacheKey as started together
+          for (let i = 0; i < pendingLoads.length; i++) {
+            if (pendingLoads[i].cacheKey === task.cacheKey) {
+              pendingLoads[i].started = true;
+            }
+          }
           activeWorkers += 1;
 
-          loadOrReuseTexture(next.el, next.cacheKey)
+          loadOrReuseTexture(task.representative.el, task.cacheKey)
             .then((entry) => {
-              if (cancelled || !threeStateRef.current) return;
-              attachTextureToMesh(next, entry);
-              // Immediately propagate newly cached texture to any sibling scenes reusing the same image URL
+              if (effectCancelled || st.disposed) return;
               for (let i = 0; i < pendingLoads.length; i++) {
                 const sibling = pendingLoads[i];
-                if (!sibling.started && sibling.cacheKey === next.cacheKey) {
+                if (sibling.cacheKey === task.cacheKey) {
                   sibling.started = true;
                   attachTextureToMesh(sibling, entry);
                 }
               }
             })
             .catch(() => {
-              // Ignored after retries & timeout so queue never blocks remaining scenes
+              // Ignored after 3 retries & 45s timeout so queue never blocks remaining scenes
             })
             .finally(() => {
               activeWorkers = Math.max(0, activeWorkers - 1);
-              if (!cancelled) {
+              if (!effectCancelled && !st.disposed) {
                 schedulePump(16);
               }
             });
@@ -1826,9 +1874,9 @@ export const MentalCanvas3D = forwardRef<MentalCanvas3DHandle, MentalCanvas3DPro
       pumpQueue();
 
       return () => {
-        cancelled = true;
+        effectCancelled = true;
         pumpQueueRef.current = null;
-        timerIds.forEach((id) => window.clearTimeout(id));
+        pumpTimerIds.forEach((id) => window.clearTimeout(id));
       };
     }, [elements, mode]);
 
