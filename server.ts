@@ -15,6 +15,7 @@ import {
 } from './src/data/defaultSeed.ts';
 import { mergeTypography } from './src/lib/typography.ts';
 import { resolveGoogleMapsTarget } from './api/resolve-maps-url.ts';
+import keepAliveHandler from './api/keep-alive.ts';
 import type {
   AdminUser,
   AssetCategory,
@@ -363,6 +364,10 @@ async function startServer() {
   // Health endpoint
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, mode: 'express-local' });
+  });
+
+  app.get('/api/keep-alive', (req, res) => {
+    void keepAliveHandler(req, res);
   });
 
   // Safe Google Maps short-link resolver (SSRF-allowlisted)

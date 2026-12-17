@@ -1,9 +1,6 @@
 import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import {
-  CheckCircle2,
-  Crosshair,
   ExternalLink,
-  Loader2,
   MapPin,
   Minus,
   Music,
@@ -19,8 +16,6 @@ import {
   buildGoogleMapsDirectionsUrl,
   extractGoogleMapsUrlFromText,
   isRawCoordinateMapsUrl,
-  parseCoordsFromGoogleMapsInput,
-  resolveGoogleMapsUrlCoords,
 } from '../lib/googleMaps.ts';
 import {
   DEFAULT_TYPOGRAPHY,
@@ -66,101 +61,17 @@ export function AdminSettingsPanel({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [uploadingMusic, setUploadingMusic] = useState(false);
   const musicInputRef = useRef<HTMLInputElement | null>(null);
-  const [coordsInput, setCoordsInput] = useState(() =>
-    typeof settings.venueLat === 'number' && typeof settings.venueLng === 'number'
-      ? `${settings.venueLat.toFixed(6)}, ${settings.venueLng.toFixed(6)}`
-      : '',
-  );
-  const [resolvingMapsUrl, setResolvingMapsUrl] = useState(false);
-  const [mapsResolveStatus, setMapsResolveStatus] = useState<{
-    type: 'success' | 'info' | 'error';
-    text: string;
-  } | null>(null);
 
   useEffect(() => {
     setForm({
       ...settings,
       typography: mergeTypography(settings.typography),
     });
-    setCoordsInput(
-      typeof settings.venueLat === 'number' && typeof settings.venueLng === 'number'
-        ? `${settings.venueLat.toFixed(6)}, ${settings.venueLng.toFixed(6)}`
-        : '',
-    );
   }, [settings]);
-
-  const handleResolveMapsUrl = async (targetUrl?: string) => {
-    const raw = (targetUrl ?? form.mapsUrl ?? '').trim();
-    if (!raw) return;
-
-    const direct = parseCoordsFromGoogleMapsInput(raw);
-    if (direct) {
-      setForm((prev) => ({
-        ...prev,
-        venueLat: direct.lat,
-        venueLng: direct.lng,
-        venuePlaceId: undefined,
-      }));
-      setCoordsInput(`${direct.lat.toFixed(6)}, ${direct.lng.toFixed(6)}`);
-      setMapsResolveStatus({
-        type: 'success',
-        text: `Titik koordinat berhasil dibaca (${direct.lat.toFixed(5)}, ${direct.lng.toFixed(5)}).`,
-      });
-      return;
-    }
-
-    setResolvingMapsUrl(true);
-    setMapsResolveStatus(null);
-    try {
-      const resolved = await resolveGoogleMapsUrlCoords(raw);
-      if (resolved) {
-        setForm((prev) => ({
-          ...prev,
-          venueLat: resolved.lat,
-          venueLng: resolved.lng,
-          venuePlaceId: undefined,
-        }));
-        setCoordsInput(`${resolved.lat.toFixed(6)}, ${resolved.lng.toFixed(6)}`);
-        setMapsResolveStatus({
-          type: 'success',
-          text: `Titik pin berhasil diekstrak dari link (${resolved.lat.toFixed(5)}, ${resolved.lng.toFixed(5)}).`,
-        });
-      } else {
-        setMapsResolveStatus({
-          type: 'info',
-          text: 'Link Google Maps akan dibuka langsung oleh tamu. Jika ingin mengunci titik koordinat rumah secara pasti, salin angka (Lat, Lng) dari Google Maps ke kolom Koordinat.',
-        });
-      }
-    } catch {
-      setMapsResolveStatus({
-        type: 'error',
-        text: 'Gagal membaca koordinat otomatis dari link. Anda tetap bisa menempel koordinat Lat, Lng secara manual.',
-      });
-    } finally {
-      setResolvingMapsUrl(false);
-    }
-  };
 
   const handleMapsUrlChange = (rawInput: string) => {
     const extracted = extractGoogleMapsUrlFromText(rawInput);
     const nextUrl = extracted ?? rawInput;
-    const direct = parseCoordsFromGoogleMapsInput(nextUrl);
-    if (direct && isRawCoordinateMapsUrl(nextUrl)) {
-      setForm((prev) => ({
-        ...prev,
-        mapsUrl: nextUrl,
-        venueLat: direct.lat,
-        venueLng: direct.lng,
-        venuePlaceId: undefined,
-      }));
-      setCoordsInput(`${direct.lat.toFixed(6)}, ${direct.lng.toFixed(6)}`);
-      setMapsResolveStatus({
-        type: 'info',
-        text: `Terdeteksi link koordinat (${direct.lat.toFixed(5)}, ${direct.lng.toFixed(5)}). Jika ingin nama tempat muncul, tempel link "Bagikan" tempat dari Google Maps.`,
-      });
-      return;
-    }
-
     setForm((prev) => ({
       ...prev,
       mapsUrl: nextUrl,
@@ -168,43 +79,6 @@ export function AdminSettingsPanel({
       venueLng: undefined,
       venuePlaceId: undefined,
     }));
-    setCoordsInput('');
-    setMapsResolveStatus(null);
-  };
-
-  const handleCoordsInputChange = (rawValue: string) => {
-    setCoordsInput(rawValue);
-    if (!rawValue.trim()) {
-      setForm((prev) => ({
-        ...prev,
-        venueLat: undefined,
-        venueLng: undefined,
-        venuePlaceId: undefined,
-      }));
-      setMapsResolveStatus(null);
-      return;
-    }
-    const parsed = parseCoordsFromGoogleMapsInput(rawValue);
-    if (parsed) {
-      setForm((prev) => {
-        const isDefaultOrEmptyUrl =
-          !prev.mapsUrl?.trim() ||
-          prev.mapsUrl.trim() === 'https://maps.google.com/?q=Dago+Pakar+Bandung';
-        return {
-          ...prev,
-          venueLat: parsed.lat,
-          venueLng: parsed.lng,
-          venuePlaceId: undefined,
-          mapsUrl: isDefaultOrEmptyUrl
-            ? `https://www.google.com/maps/search/?api=1&query=${parsed.lat},${parsed.lng}`
-            : prev.mapsUrl,
-        };
-      });
-      setMapsResolveStatus({
-        type: 'success',
-        text: `Koordinat valid terpasang (${parsed.lat.toFixed(5)}, ${parsed.lng.toFixed(5)}).`,
-      });
-    }
   };
 
   const updateTypographySlot = (
@@ -262,6 +136,9 @@ export function AdminSettingsPanel({
 
     const payload: WeddingSettings = {
       ...form,
+      venueLat: undefined,
+      venueLng: undefined,
+      venuePlaceId: undefined,
       coupleHeadline: `${groomFirst} & ${brideFirst}`,
       giftBankName: form.giftAccounts?.[0]?.bankName ?? form.giftBankName,
       giftAccountNumber: form.giftAccounts?.[0]?.accountNumber ?? form.giftAccountNumber,
@@ -641,58 +518,25 @@ export function AdminSettingsPanel({
             <div className="flex items-center gap-2">
               <MapPin className="w-4 h-4 text-[#C47D8E] shrink-0" />
               <p className="text-xs font-semibold text-[#3A2D32]">
-                Lokasi Google Maps (Gratis, Tanpa API Key / Billing)
+                Lokasi Google Maps (Langsung ke Tempat, Bukan Koordinat)
               </p>
             </div>
-            <div className="flex flex-wrap items-center gap-2">
-              {typeof form.venueLat === 'number' && typeof form.venueLng === 'number' && (
-                <>
-                  <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[#3B5B47]">
-                    <CheckCircle2 className="w-3.5 h-3.5" />
-                    <span className="tabular-nums">
-                      Pin Terpasang ({form.venueLat.toFixed(5)}, {form.venueLng.toFixed(5)})
-                    </span>
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setForm((prev) => ({
-                        ...prev,
-                        venueLat: undefined,
-                        venueLng: undefined,
-                        venuePlaceId: undefined,
-                      }));
-                      setCoordsInput('');
-                      setMapsResolveStatus(null);
-                    }}
-                    title="Hapus koordinat pin tersimpan"
-                    className="inline-flex items-center gap-1 rounded-lg border border-[#DFD6D1] bg-white px-2 py-0.5 text-[10px] font-medium text-[#6E5D63] hover:text-[#8F3A4E] cursor-pointer"
-                  >
-                    <RotateCcw className="w-3 h-3" />
-                    <span>Reset Pin</span>
-                  </button>
-                </>
-              )}
-              <a
-                href={buildGoogleMapsDirectionsUrl({
-                  venueName: form.akadVenue,
-                  address: form.akadAddress,
-                  lat: form.venueLat,
-                  lng: form.venueLng,
-                  placeId: form.venuePlaceId,
-                  fallbackUrl: form.mapsUrl,
-                })}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex items-center gap-1 rounded-lg border border-[#DFD6D1] bg-white px-2.5 py-1 text-[11px] font-medium text-[#C47D8E] hover:bg-[#FBF1F3]"
-              >
-                <span>Tes Buka Link</span>
-                <ExternalLink className="w-3 h-3" />
-              </a>
-            </div>
+            <a
+              href={buildGoogleMapsDirectionsUrl({
+                venueName: form.akadVenue,
+                address: form.akadAddress,
+                fallbackUrl: form.mapsUrl,
+              })}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1 rounded-lg border border-[#DFD6D1] bg-white px-2.5 py-1 text-[11px] font-medium text-[#C47D8E] hover:bg-[#FBF1F3]"
+            >
+              <span>Tes Buka Link</span>
+              <ExternalLink className="w-3 h-3" />
+            </a>
           </div>
           <p className="text-[11px] text-[#6E5D63] leading-relaxed">
-            <strong>Link Google Maps</strong> yang Anda tempel akan dibuka persis apa adanya saat tamu menekan <em>Buka Google Maps</em> sehingga nama tempat &amp; detail lokasi dari aplikasi Google Maps tetap muncul. Kolom koordinat hanya dipakai jika rumah acara tidak punya nama tempat dan Anda hanya menempel titik koordinat.
+            Tempel link tempat dari tombol <strong>Bagikan</strong> di aplikasi Google Maps (contoh: <code className="px-1 rounded bg-white">https://maps.app.goo.gl/...</code>). Saat tamu mengetuk <em>Buka Google Maps</em>, aplikasi akan membuka halaman tempat tersebut apa adanya—bukan angka koordinat.
           </p>
         </div>
 
@@ -722,47 +566,29 @@ export function AdminSettingsPanel({
           </div>
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          <div>
-            <label className="block text-xs font-medium text-[#3A2D32] mb-1.5">
-              Link Google Maps (Dari Tombol Bagikan / URL Browser)
-            </label>
-            <div className="flex gap-2">
-              <input
-                type="text"
-                value={form.mapsUrl}
-                onChange={(e) => handleMapsUrlChange(e.target.value)}
-                placeholder="https://maps.app.goo.gl/... atau teks bagikan dari Google Maps"
-                className="flex-1 min-w-0 rounded-xl border border-[#DFD6D1] bg-[#FBF8F6] px-3.5 py-2 text-xs"
-              />
-              <button
-                type="button"
-                onClick={() => void handleResolveMapsUrl()}
-                disabled={resolvingMapsUrl || !form.mapsUrl.trim()}
-                title="Opsional: ekstrak angka koordinat dari link"
-                className="inline-flex items-center gap-1.5 rounded-xl border border-[#DFD6D1] bg-white px-3 py-2 text-xs font-medium text-[#3A2D32] hover:bg-[#FBF8F6] disabled:opacity-50 cursor-pointer shrink-0"
-              >
-                {resolvingMapsUrl ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin text-[#C47D8E]" />
-                ) : (
-                  <Crosshair className="w-3.5 h-3.5 text-[#C47D8E]" />
-                )}
-                <span>Ambil Pin</span>
-              </button>
-            </div>
-          </div>
-
-          <div>
-            <label className="block text-xs font-medium text-[#3A2D32] mb-1.5">
-              Koordinat Pin (Opsional, Jika Tanpa Link Tempat)
-            </label>
+        <div>
+          <label className="block text-xs font-medium text-[#3A2D32] mb-1.5">
+            Link Tempat Google Maps (Dari Tombol Bagikan Google Maps)
+          </label>
+          <div className="flex gap-2">
             <input
               type="text"
-              value={coordsInput}
-              onChange={(e) => handleCoordsInputChange(e.target.value)}
-              placeholder="Contoh: -7.234567, 108.345678 (tekan & tahan rumah di Google Maps)"
-              className="w-full rounded-xl border border-[#DFD6D1] bg-[#FBF8F6] px-3.5 py-2 text-xs tabular-nums"
+              value={form.mapsUrl}
+              onChange={(e) => handleMapsUrlChange(e.target.value)}
+              placeholder="https://maps.app.goo.gl/... (tempel link Bagikan tempat di sini)"
+              className="flex-1 min-w-0 rounded-xl border border-[#DFD6D1] bg-[#FBF8F6] px-3.5 py-2 text-xs"
             />
+            {form.mapsUrl && (
+              <button
+                type="button"
+                onClick={() => handleMapsUrlChange('')}
+                title="Kosongkan kolom link"
+                className="inline-flex items-center gap-1 rounded-xl border border-[#DFD6D1] bg-white px-3 py-2 text-xs font-medium text-[#6E5D63] hover:text-[#8F3A4E] cursor-pointer shrink-0"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>Hapus Link</span>
+              </button>
+            )}
           </div>
         </div>
 
@@ -775,9 +601,6 @@ export function AdminSettingsPanel({
           const effectivePreview = buildGoogleMapsDirectionsUrl({
             venueName: form.akadVenue,
             address: form.akadAddress,
-            lat: form.venueLat,
-            lng: form.venueLng,
-            placeId: form.venuePlaceId,
             fallbackUrl: form.mapsUrl,
           });
           return isNamedShareLink ? (
@@ -787,25 +610,11 @@ export function AdminSettingsPanel({
             </p>
           ) : (
             <p className="rounded-lg border border-[#E7C6CE] bg-[#FBF1F3] px-3 py-2 text-[11px] text-[#8F3A4E] leading-relaxed">
-              <strong>⚠ Link saat ini berupa koordinat / setelan awal:</strong>{' '}
-              <span className="font-mono break-all">{effectivePreview}</span>. Jika ingin tempat bernama yang muncul di Google Maps, tempel ulang link <strong>Bagikan</strong> (<code className="px-1 rounded bg-white">https://maps.app.goo.gl/...</code>) dari aplikasi Google Maps ke kolom <strong>Link Google Maps</strong> di atas lalu klik <strong>Simpan Pengaturan</strong>.
+              <strong>⚠ Belum memakai link tempat Google Maps:</strong> Kolom saat ini masih kosong, setelan awal, atau berisi link koordinat lama. Klik <strong>Hapus Link</strong> lalu tempel link <strong>Bagikan</strong> tempat (<code className="px-1 rounded bg-white">https://maps.app.goo.gl/...</code>) dari aplikasi Google Maps dan tekan <strong>Simpan Pengaturan</strong>. (Saat ini tombol tamu diarahkan ke pencarian nama tempat/alamat:{' '}
+              <span className="font-mono break-all">{effectivePreview}</span>)
             </p>
           );
         })()}
-
-        {mapsResolveStatus && (
-          <p
-            className={`text-[11px] leading-relaxed ${
-              mapsResolveStatus.type === 'success'
-                ? 'text-[#3B5B47]'
-                : mapsResolveStatus.type === 'error'
-                  ? 'text-[#8F3A4E]'
-                  : 'text-[#6E5D63]'
-            }`}
-          >
-            {mapsResolveStatus.text}
-          </p>
-        )}
       </div>
 
       {/* Scene 5 & 6: Gift & Sky Closing Thanks */}

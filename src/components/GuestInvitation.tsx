@@ -13,7 +13,7 @@ import {
 } from 'lucide-react';
 import { FloralGateCurtain } from './FloralGateCurtain.tsx';
 import { MentalCanvas3D } from './MentalCanvas3D.tsx';
-import { SmokeBackdrop } from './SmokeBackdrop.tsx';
+import { SmokeBackdrop, prewarmSmokeBackdrop } from './SmokeBackdrop.tsx';
 import { buildGoogleMapsDirectionsUrl } from '../lib/googleMaps.ts';
 import {
   DEFAULT_TYPOGRAPHY,
@@ -71,6 +71,8 @@ export function GuestInvitation({
   const [hasOpened, setHasOpened] = useState(false);
   const [musicOn, setMusicOn] = useState(false);
   const [scrollProgress, setScrollProgress] = useState(0);
+  const scrollProgressRef = useRef(0);
+  const lastCommittedScrollRef = useRef(0);
   const [rsvpModalOpen, setRsvpModalOpen] = useState(false);
   const [copiedAccountId, setCopiedAccountId] = useState<string | null>(null);
   const [countdown, setCountdown] = useState(() =>
@@ -122,23 +124,50 @@ export function GuestInvitation({
   }, [settings.weddingDateIso]);
 
   useEffect(() => {
-    const onScroll = () => {
+    let rafId: number | null = null;
+    const syncScroll = () => {
       const maxScroll = Math.max(
         1,
         document.documentElement.scrollHeight - window.innerHeight,
       );
       const progress = Math.min(1, Math.max(0, window.scrollY / maxScroll));
-      setScrollProgress(progress);
+      scrollProgressRef.current = progress;
+      if (rafId !== null) return;
+      rafId = window.requestAnimationFrame(() => {
+        rafId = null;
+        const cur = scrollProgressRef.current;
+        if (
+          Math.abs(cur - lastCommittedScrollRef.current) >= 0.0025 ||
+          cur === 0 ||
+          cur === 1
+        ) {
+          lastCommittedScrollRef.current = cur;
+          setScrollProgress(cur);
+        }
+      });
     };
 
-    onScroll();
-    window.addEventListener('scroll', onScroll, { passive: true });
-    return () => window.removeEventListener('scroll', onScroll);
+    syncScroll();
+    window.addEventListener('scroll', syncScroll, { passive: true });
+    return () => {
+      window.removeEventListener('scroll', syncScroll);
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
+    };
   }, []);
 
   useEffect(() => {
-    ambientMusic.setTrack(settings.musicUrl || '');
-  }, [settings.musicUrl]);
+    if (!bundleReady || !settings.smokeImageUrl) return;
+    const tid = window.setTimeout(() => {
+      prewarmSmokeBackdrop(settings.smokeImageUrl);
+    }, 180);
+    return () => window.clearTimeout(tid);
+  }, [bundleReady, settings.smokeImageUrl]);
+
+  useEffect(() => {
+    if (hasOpened) {
+      ambientMusic.setTrack(settings.musicUrl || '');
+    }
+  }, [hasOpened, settings.musicUrl]);
 
   useEffect(() => {
     return () => {
@@ -279,6 +308,8 @@ export function GuestInvitation({
           elements={bundleReady ? elements : []}
           cameraStops={cameraStops}
           scrollProgress={scrollProgress}
+          scrollProgressRef={scrollProgressRef}
+          gateOpened={hasOpened}
           skyColorHex={settings.skyColorHex}
           mode="guest"
         />

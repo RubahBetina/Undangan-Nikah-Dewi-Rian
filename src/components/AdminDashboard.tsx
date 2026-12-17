@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { lazy, Suspense, useEffect, useState } from 'react';
 import {
   Check,
   Copy,
@@ -13,12 +13,21 @@ import {
 } from 'lucide-react';
 import schemaSqlRaw from '../../supabase/schema.sql?raw';
 import { DEFAULT_CAMERA_STOPS, DEFAULT_ELEMENTS } from '../data/defaultSeed.ts';
-import { AdminAssetsPanel } from './AdminAssetsPanel.tsx';
 import { AdminAuth } from './AdminAuth.tsx';
-import { AdminCanvasStudio } from './AdminCanvasStudio.tsx';
-import { AdminRsvpPanel } from './AdminRsvpPanel.tsx';
-import { AdminSettingsPanel } from './AdminSettingsPanel.tsx';
 import { dataService } from '../services/dataService.ts';
+
+const AdminAssetsPanel = lazy(() =>
+  import('./AdminAssetsPanel.tsx').then((m) => ({ default: m.AdminAssetsPanel })),
+);
+const AdminCanvasStudio = lazy(() =>
+  import('./AdminCanvasStudio.tsx').then((m) => ({ default: m.AdminCanvasStudio })),
+);
+const AdminRsvpPanel = lazy(() =>
+  import('./AdminRsvpPanel.tsx').then((m) => ({ default: m.AdminRsvpPanel })),
+);
+const AdminSettingsPanel = lazy(() =>
+  import('./AdminSettingsPanel.tsx').then((m) => ({ default: m.AdminSettingsPanel })),
+);
 import type {
   AdminUser,
   CameraStop,
@@ -35,11 +44,15 @@ type AdminTab = 'canvas' | 'assets' | 'settings' | 'rsvps';
 interface AdminDashboardProps {
   bundle: InvitationBundle;
   onBundleChange: (next: InvitationBundle) => void;
+  bundleLoadError?: string | null;
+  onRetryBundle?: () => void;
 }
 
 export function AdminDashboard({
   bundle,
   onBundleChange,
+  bundleLoadError = null,
+  onRetryBundle,
 }: AdminDashboardProps) {
   const [user, setUser] = useState<AdminUser | null>(null);
   const [checkingAuth, setCheckingAuth] = useState(true);
@@ -113,6 +126,10 @@ export function AdminDashboard({
   };
 
   const handleSaveCanvas = async () => {
+    if (bundleLoadError) {
+      showToast('Data server gagal dimuat sebelumnya. Klik "Muat Ulang Data" terlebih dahulu agar data Anda tidak tertimpa.');
+      return;
+    }
     setSaving(true);
     try {
       const saved = await dataService.saveCanvas(elements, cameraStops);
@@ -159,6 +176,11 @@ export function AdminDashboard({
   };
 
   const handleSaveSettings = async (nextSettings: WeddingSettings) => {
+    if (bundleLoadError) {
+      const err = new Error('Data server gagal dimuat sebelumnya. Klik "Muat Ulang Data" sebelum menyimpan agar data lama tidak tertimpa.');
+      showToast(err.message);
+      throw err;
+    }
     setSaving(true);
     try {
       const saved = await dataService.updateSettings(nextSettings);
@@ -177,13 +199,17 @@ export function AdminDashboard({
   const isRegistrationLocked = bundle.settings.registrationLocked !== false;
 
   const handleToggleRegistrationLock = async () => {
+    if (bundleLoadError) {
+      showToast('Data server gagal dimuat. Klik "Muat Ulang Data" terlebih dahulu.');
+      return;
+    }
     const nextLocked = !isRegistrationLocked;
     setSaving(true);
     try {
-      const saved = await dataService.updateSettings({
-        ...bundle.settings,
-        registrationLocked: nextLocked,
-      });
+      const saved = await dataService.patchSceneConfig(
+        { registrationLocked: nextLocked },
+        bundle.settings,
+      );
       onBundleChange({ ...bundle, settings: saved });
       showToast(
         nextLocked
@@ -235,23 +261,28 @@ export function AdminDashboard({
     targetId: string,
     asset: MediaAsset,
   ) => {
+    if (bundleLoadError) {
+      const err = new Error('Data server gagal dimuat. Klik "Muat Ulang Data" terlebih dahulu.');
+      showToast(err.message);
+      throw err;
+    }
     setSaving(true);
     try {
       if (slotType === 'gate') {
-        const saved = await dataService.updateSettings({
-          ...bundle.settings,
-          gateImageUrl: asset.url,
-        });
+        const saved = await dataService.patchSceneConfig(
+          { gateImageUrl: asset.url },
+          bundle.settings,
+        );
         onBundleChange({ ...bundle, settings: saved });
         showToast('Gambar gerbang pembuka & penutup berhasil diganti.');
         return;
       }
 
       if (slotType === 'smoke') {
-        const saved = await dataService.updateSettings({
-          ...bundle.settings,
-          smokeImageUrl: asset.url,
-        });
+        const saved = await dataService.patchSceneConfig(
+          { smokeImageUrl: asset.url },
+          bundle.settings,
+        );
         onBundleChange({ ...bundle, settings: saved });
         showToast('Gambar elemen asap alas teks berhasil diganti.');
         return;
@@ -513,6 +544,23 @@ export function AdminDashboard({
           </div>
         </header>
 
+        {bundleLoadError && (
+          <div className="mx-6 mt-4 rounded-xl border border-[#E7C6CE] bg-[#FBECEF] px-4 py-3 text-xs text-[#8F3A4E] flex flex-wrap items-center justify-between gap-3 leading-relaxed">
+            <div>
+              <strong>Data database gagal dimuat:</strong> {bundleLoadError} Penyimpanan ditahan sementara agar data asli Anda tidak tertimpa setelan awal.
+            </div>
+            {onRetryBundle && (
+              <button
+                type="button"
+                onClick={onRetryBundle}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[#8F3A4E] px-3 py-1.5 text-[11px] font-medium text-white hover:bg-[#7A2F42] transition-colors cursor-pointer whitespace-nowrap shrink-0"
+              >
+                Muat Ulang Data
+              </button>
+            )}
+          </div>
+        )}
+
         {schemaMissing && (
           <div className="mx-6 mt-4 rounded-xl border border-[#E7C6CE] bg-[#FBECEF] px-4 py-3 text-xs text-[#8F3A4E] flex flex-wrap items-center justify-between gap-3 leading-relaxed">
             <div>
@@ -536,54 +584,62 @@ export function AdminDashboard({
         )}
 
         <main className="p-6 max-w-[1440px] w-full mx-auto">
-          {activeTab === 'canvas' && (
-            <AdminCanvasStudio
-              elements={elements}
-              cameraStops={cameraStops}
-              assets={assets}
-              skyColorHex={bundle.settings.skyColorHex}
-              selectedElementId={selectedElementId}
-              onSelectElement={setSelectedElementId}
-              onElementsChange={setElements}
-              onCameraStopsChange={setCameraStops}
-              onSaveCanvas={handleSaveCanvas}
-              onResetCanvas={handleResetCanvas}
-              onReplaceElementAsset={handleReplaceSlotAsset}
-              onAssetsChange={setAssets}
-              saving={saving}
-            />
-          )}
+          <Suspense
+            fallback={
+              <div className="py-20 text-center text-xs text-[#6E5D63]">
+                Memuat panel studio...
+              </div>
+            }
+          >
+            {activeTab === 'canvas' && (
+              <AdminCanvasStudio
+                elements={elements}
+                cameraStops={cameraStops}
+                assets={assets}
+                skyColorHex={bundle.settings.skyColorHex}
+                selectedElementId={selectedElementId}
+                onSelectElement={setSelectedElementId}
+                onElementsChange={setElements}
+                onCameraStopsChange={setCameraStops}
+                onSaveCanvas={handleSaveCanvas}
+                onResetCanvas={handleResetCanvas}
+                onReplaceElementAsset={handleReplaceSlotAsset}
+                onAssetsChange={setAssets}
+                saving={saving}
+              />
+            )}
 
-          {activeTab === 'assets' && (
-            <AdminAssetsPanel
-              assets={assets}
-              elements={elements}
-              settings={bundle.settings}
-              onAssetsChange={setAssets}
-              onAddToCanvas={handleAddAssetToCanvas}
-              onReplaceSlotAsset={handleReplaceSlotAsset}
-            />
-          )}
+            {activeTab === 'assets' && (
+              <AdminAssetsPanel
+                assets={assets}
+                elements={elements}
+                settings={bundle.settings}
+                onAssetsChange={setAssets}
+                onAddToCanvas={handleAddAssetToCanvas}
+                onReplaceSlotAsset={handleReplaceSlotAsset}
+              />
+            )}
 
-          {activeTab === 'settings' && (
-            <AdminSettingsPanel
-              settings={bundle.settings}
-              assets={assets}
-              onSave={handleSaveSettings}
-              saving={saving}
-            />
-          )}
+            {activeTab === 'settings' && (
+              <AdminSettingsPanel
+                settings={bundle.settings}
+                assets={assets}
+                onSave={handleSaveSettings}
+                saving={saving}
+              />
+            )}
 
-          {activeTab === 'rsvps' && (
-            <AdminRsvpPanel
-              rsvps={rsvps}
-              wishes={wishes}
-              onUpdateRsvp={handleUpdateRsvp}
-              onDeleteRsvp={handleDeleteRsvp}
-              onUpdateWish={handleUpdateWish}
-              onDeleteWish={handleDeleteWish}
-            />
-          )}
+            {activeTab === 'rsvps' && (
+              <AdminRsvpPanel
+                rsvps={rsvps}
+                wishes={wishes}
+                onUpdateRsvp={handleUpdateRsvp}
+                onDeleteRsvp={handleDeleteRsvp}
+                onUpdateWish={handleUpdateWish}
+                onDeleteWish={handleDeleteWish}
+              />
+            )}
+          </Suspense>
         </main>
       </div>
     </div>

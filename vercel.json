@@ -23,6 +23,12 @@
       ]
     }
   ],
+  "crons": [
+    {
+      "path": "/api/keep-alive",
+      "schedule": "0 3 * * *"
+    }
+  ],
   "rewrites": [
     {
       "source": "/((?!api/|assets/|src/|.*\\..*).*)",

@@ -1,4 +1,4 @@
-import { useEffect, useImperativeHandle, useRef, forwardRef } from 'react';
+import { useEffect, useImperativeHandle, useRef, forwardRef, type MutableRefObject } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { TransformControls } from 'three/addons/controls/TransformControls.js';
@@ -21,6 +21,8 @@ interface MentalCanvas3DProps {
   elements: CanvasElement[];
   cameraStops: CameraStop[];
   scrollProgress: number; // 0..1
+  scrollProgressRef?: MutableRefObject<number>;
+  gateOpened?: boolean;
   skyColorHex?: string;
   mode?: 'guest' | 'editor';
   isOrbitMode?: boolean;
@@ -214,8 +216,12 @@ function buildProcessedTexture(
   const naturalW = img.naturalWidth || 512;
   const naturalH = img.naturalHeight || 512;
   const aspect = naturalW / Math.max(1, naturalH);
+  const isMobileViewport =
+    typeof window !== 'undefined' && window.innerWidth < 768;
 
-  const hardMax = Math.min(2048, maxTexDim || 2048);
+  // Preserve full native resolution of bundled artwork (up to 1376px on mobile, 1800px desktop)
+  const capTarget = isMobileViewport ? 1376 : 1800;
+  const hardMax = Math.min(capTarget, maxTexDim || 2048);
 
   // Fast 128px probe (<0.2ms) to detect native alpha transparency and excess empty margins
   let canReadPixels = true;
@@ -339,7 +345,8 @@ function buildProcessedTexture(
     }
   }
 
-  const maxDim = Math.min(1600, hardMax);
+  const bfsTarget = isMobileViewport ? 1024 : 1400;
+  const maxDim = Math.min(bfsTarget, hardMax);
   const scale = Math.min(1, maxDim / Math.max(naturalW, naturalH));
   const w = Math.max(2, Math.round(naturalW * scale));
   const h = Math.max(2, Math.round(naturalH * scale));
@@ -521,17 +528,16 @@ function catmullRom(p0: number, p1: number, p2: number, p3: number, t: number): 
 }
 
 function interpolateCameraStops(
-  stops: CameraStop[],
+  sorted: CameraStop[],
   t: number,
   outPos: THREE.Vector3,
   outLook: THREE.Vector3,
 ) {
-  if (stops.length === 0) {
+  if (sorted.length === 0) {
     outPos.set(0, 0.2, 8);
     outLook.set(0, 0, -4);
     return;
   }
-  const sorted = [...stops].sort((a, b) => a.scrollAt - b.scrollAt);
   if (sorted.length === 1 || t <= sorted[0].scrollAt) {
     const s = sorted[0];
     outPos.set(s.camX, s.camY, s.camZ);
@@ -574,12 +580,25 @@ function interpolateCameraStops(
   );
 }
 
+function getActiveChapterFromStops(sortedStops: CameraStop[], t: number): number {
+  if (sortedStops.length === 0) return 0;
+  let active = 0;
+  for (let i = 0; i < sortedStops.length; i++) {
+    if (t >= sortedStops[i].scrollAt - 0.08) {
+      active = Math.min(5, i);
+    }
+  }
+  return active;
+}
+
 export const MentalCanvas3D = forwardRef<MentalCanvas3DHandle, MentalCanvas3DProps>(
   function MentalCanvas3D(
     {
       elements,
       cameraStops,
       scrollProgress,
+      scrollProgressRef,
+      gateOpened = true,
       skyColorHex = '#FBF8F6',
       mode = 'guest',
       isOrbitMode = false,
@@ -595,8 +614,16 @@ export const MentalCanvas3D = forwardRef<MentalCanvas3DHandle, MentalCanvas3DPro
 
     // Mutable refs so React state updates never recreate the WebGL context
     const elementsRef = useRef(elements);
-    const stopsRef = useRef(cameraStops);
+    const sortedStopsRef = useRef<CameraStop[]>([]);
+    const elementMetaRef = useRef<
+      Map<string, { isBackdrop: boolean; isTreeOrVine: boolean }>
+    >(new Map());
     const scrollRef = useRef(scrollProgress);
+    const externalScrollRef = useRef(scrollProgressRef);
+    const gateOpenedRef = useRef(gateOpened);
+    const activeChapterRef = useRef(0);
+    const lastScrollTsRef = useRef(0);
+    const pumpQueueRef = useRef<(() => void) | null>(null);
     const orbitModeRef = useRef(isOrbitMode);
     const interactiveInspectRef = useRef(interactiveInspect);
     const selectedIdRef = useRef(selectedElementId);
@@ -606,8 +633,10 @@ export const MentalCanvas3D = forwardRef<MentalCanvas3DHandle, MentalCanvas3DPro
     const skyColorRef = useRef(skyColorHex);
 
     elementsRef.current = elements;
-    stopsRef.current = cameraStops;
+    sortedStopsRef.current = [...cameraStops].sort((a, b) => a.scrollAt - b.scrollAt);
     scrollRef.current = scrollProgress;
+    externalScrollRef.current = scrollProgressRef;
+    gateOpenedRef.current = gateOpened;
     orbitModeRef.current = isOrbitMode;
     interactiveInspectRef.current = interactiveInspect;
     selectedIdRef.current = selectedElementId;
@@ -615,6 +644,28 @@ export const MentalCanvas3D = forwardRef<MentalCanvas3DHandle, MentalCanvas3DPro
     onTransformRef.current = onTransformElement;
     gizmoModeRef.current = gizmoMode;
     skyColorRef.current = skyColorHex;
+
+    // Precompute element flags whenever elements array updates (zero string allocations inside tick)
+    const metaMap = elementMetaRef.current;
+    metaMap.clear();
+    for (let i = 0; i < elements.length; i++) {
+      const el = elements[i];
+      const lowerLabel = el.label.toLowerCase();
+      metaMap.set(el.id, {
+        isBackdrop: isBackdropElement(el),
+        isTreeOrVine:
+          lowerLabel.includes('pohon') ||
+          lowerLabel.includes('sulur') ||
+          el.swayAmplitude >= 0.015,
+      });
+    }
+
+    // Wake staged loader immediately when guest opens the floral gate
+    useEffect(() => {
+      if (gateOpened) {
+        pumpQueueRef.current?.();
+      }
+    }, [gateOpened]);
 
     // Scene internals stored in refs for incremental synchronization
     const threeStateRef = useRef<{
@@ -631,6 +682,7 @@ export const MentalCanvas3D = forwardRef<MentalCanvas3DHandle, MentalCanvas3DPro
       inFlightTextures: Map<string, Promise<CachedTextureEntry>>;
       maxAnisotropy: number;
       maxTexDim: number;
+      isLowEndMobile: boolean;
     } | null>(null);
 
     useImperativeHandle(ref, () => ({
@@ -670,21 +722,36 @@ export const MentalCanvas3D = forwardRef<MentalCanvas3DHandle, MentalCanvas3DPro
       const camera = new THREE.PerspectiveCamera(responsiveFov, aspect, 0.1, 200);
       camera.position.set(0, 0.1, 6.5);
 
+      const isMobileScreen = width < 768;
+      const deviceMem = (navigator as unknown as { deviceMemory?: number }).deviceMemory;
+      const cpuCores = navigator.hardwareConcurrency || 4;
+      const isLowEndMobile =
+        isMobileScreen &&
+        ((typeof deviceMem === 'number' && deviceMem <= 4) || cpuCores <= 4);
+
       const renderer = new THREE.WebGLRenderer({
         antialias: !isSoftwareGl,
         powerPreference: 'high-performance',
         alpha: false,
       });
 
-      const maxAnisotropy = renderer.capabilities.getMaxAnisotropy();
+      const rawMaxAnisotropy = renderer.capabilities.getMaxAnisotropy();
+      const maxAnisotropy = isMobileScreen
+        ? Math.min(4, rawMaxAnisotropy)
+        : Math.min(12, rawMaxAnisotropy);
       const maxTexDim = renderer.capabilities.maxTextureSize || 2048;
 
-      // Keep crisp pastel ink & watercolor clarity without ACES contrast compression
-      const isMobileScreen = width < 768;
+      // Keep crisp pastel ink & watercolor clarity while protecting mobile GPUs from excessive overdraw
       renderer.outputColorSpace = THREE.SRGBColorSpace;
       renderer.toneMapping = THREE.NoToneMapping;
       renderer.setPixelRatio(
-        isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 3),
+        isSoftwareGl
+          ? 1
+          : isLowEndMobile
+            ? Math.min(window.devicePixelRatio, 1.45)
+            : isMobileScreen
+              ? Math.min(window.devicePixelRatio, 1.75)
+              : Math.min(window.devicePixelRatio, 2.25),
       );
       renderer.setSize(width, height);
       renderer.domElement.style.display = 'block';
@@ -721,7 +788,8 @@ export const MentalCanvas3D = forwardRef<MentalCanvas3DHandle, MentalCanvas3DPro
       scene.add(selectionOutline);
 
       // Falling Sakura & Rose Petals (InstancedMesh keeping active density in front of camera)
-      const petalCount = isMobileScreen || isSoftwareGl ? 75 : 135;
+      const petalCount =
+        isSoftwareGl || isLowEndMobile ? 38 : isMobileScreen ? 56 : 120;
       const petalTex = createWatercolorPetalTexture();
       const petalGeo = new THREE.PlaneGeometry(0.16, 0.22);
       const petalMat = new THREE.MeshBasicMaterial({
@@ -936,11 +1004,18 @@ export const MentalCanvas3D = forwardRef<MentalCanvas3DHandle, MentalCanvas3DPro
         inFlightTextures,
         maxAnisotropy,
         maxTexDim,
+        isLowEndMobile,
       };
 
-      // Pointer parallax tracking for guest & scrub preview
+      const handleWindowScroll = () => {
+        lastScrollTsRef.current = performance.now();
+      };
+      window.addEventListener('scroll', handleWindowScroll, { passive: true });
+
+      // Pointer parallax tracking for guest & scrub preview (skip on touch-only devices to avoid extra work)
       const pointerParallax = { x: 0, y: 0 };
       const handlePointerMove = (e: PointerEvent) => {
+        if (e.pointerType === 'touch') return;
         const rect = renderer.domElement.getBoundingClientRect();
         const nx = ((e.clientX - rect.left) / Math.max(1, rect.width)) * 2 - 1;
         const ny = -((e.clientY - rect.top) / Math.max(1, rect.height)) * 2 + 1;
@@ -1041,14 +1116,27 @@ export const MentalCanvas3D = forwardRef<MentalCanvas3DHandle, MentalCanvas3DPro
 
         editorGrid.visible = mode === 'editor' && orbitModeRef.current;
 
+        const liveScroll = externalScrollRef.current
+          ? externalScrollRef.current.current
+          : scrollRef.current;
+
+        const nextActiveChap = getActiveChapterFromStops(
+          sortedStopsRef.current,
+          liveScroll,
+        );
+        if (nextActiveChap !== activeChapterRef.current) {
+          activeChapterRef.current = nextActiveChap;
+          pumpQueueRef.current?.();
+        }
+
         if (useOrbit) {
           orbitControls.enabled = !isDraggingGizmo;
           orbitControls.update();
         } else {
           orbitControls.enabled = false;
           interpolateCameraStops(
-            stopsRef.current,
-            scrollRef.current,
+            sortedStopsRef.current,
+            liveScroll,
             _targetCamPos,
             _targetLookAt,
           );
@@ -1103,6 +1191,7 @@ export const MentalCanvas3D = forwardRef<MentalCanvas3DHandle, MentalCanvas3DPro
 
         // Living botanical sway, viewport cover sizing for backdrops, & smooth camera cross-fade
         const currentElements = elementsRef.current;
+        const metaLookup = elementMetaRef.current;
         const tanHalfFov = Math.tan(THREE.MathUtils.degToRad(camera.fov * 0.5));
         for (let i = 0; i < currentElements.length; i++) {
           const el = currentElements[i];
@@ -1119,9 +1208,14 @@ export const MentalCanvas3D = forwardRef<MentalCanvas3DHandle, MentalCanvas3DPro
             continue;
           }
 
+          const elMeta = metaLookup.get(el.id);
+          const isTreeOrVine = elMeta ? elMeta.isTreeOrVine : false;
+          const isBackdrop = elMeta ? elMeta.isBackdrop : false;
+
           const distFromCam = camera.position.z - el.z;
+          const maxCullDist = isBackdrop ? 28 : 22;
           if (!useOrbit) {
-            if (distFromCam <= 0.15 || distFromCam > 22) {
+            if (distFromCam <= 0.15 || distFromCam > maxCullDist) {
               mesh.visible = false;
               continue;
             }
@@ -1142,10 +1236,6 @@ export const MentalCanvas3D = forwardRef<MentalCanvas3DHandle, MentalCanvas3DPro
 
           const phase = i * 1.37;
           const motionScale = prefersReducedMotion ? 0 : 1;
-          const isTreeOrVine =
-            el.label.toLowerCase().includes('pohon') ||
-            el.label.toLowerCase().includes('sulur') ||
-            el.swayAmplitude >= 0.015;
 
           const primarySway =
             Math.sin(elapsed * el.swaySpeed + phase) * el.swayAmplitude * motionScale;
@@ -1168,7 +1258,7 @@ export const MentalCanvas3D = forwardRef<MentalCanvas3DHandle, MentalCanvas3DPro
           let fitH = el.scale * getAspectScaleFactor(aspect);
           let fitW = fitH * aspect;
 
-          if (isBackdropElement(el) && !useOrbit) {
+          if (isBackdrop && !useOrbit) {
             // Ensure full-bleed scene backdrops cover 100% of viewport even during oblique left-right sweeps
             const effDist = Math.max(4.5, Math.abs(distFromCam));
             const visH = 2 * effDist * tanHalfFov;
@@ -1273,34 +1363,39 @@ export const MentalCanvas3D = forwardRef<MentalCanvas3DHandle, MentalCanvas3DPro
         }
 
         // Update animated birds/doves gliding across Scene 6 Pastel Sky
-        for (let i = 0; i < birds.length; i++) {
-          const bd = birds[i];
-          const dCam = camera.position.z - bd.z;
-          if (!useOrbit && (dCam <= 0.4 || dCam > 18)) {
-            bd.root.visible = false;
-            continue;
+        if (!useOrbit && camera.position.z > -31) {
+          birdGroup.visible = false;
+        } else {
+          birdGroup.visible = true;
+          for (let i = 0; i < birds.length; i++) {
+            const bd = birds[i];
+            const dCam = camera.position.z - bd.z;
+            if (!useOrbit && (dCam <= 0.4 || dCam > 18)) {
+              bd.root.visible = false;
+              continue;
+            }
+            bd.root.visible = true;
+
+            const span = 6.8;
+            const progress = (((elapsed * bd.speed + bd.phase * 0.9) % span) + span) % span;
+            const xPos = (progress - span * 0.5) * bd.dir;
+            const yPos =
+              bd.baseY +
+              Math.sin(elapsed * 1.1 + bd.phase) * 0.22 +
+              (progress / span) * 0.45;
+            const flap = prefersReducedMotion
+              ? 0.2
+              : Math.sin(elapsed * 7.5 + bd.phase * 1.9) * 0.62;
+
+            bd.root.position.set(xPos, yPos, bd.z);
+            bd.root.rotation.set(
+              0.22,
+              bd.dir > 0 ? -0.35 : Math.PI + 0.35,
+              Math.sin(elapsed * 1.2 + bd.phase) * 0.08,
+            );
+            bd.lw.rotation.z = flap;
+            bd.rw.rotation.z = -flap;
           }
-          bd.root.visible = true;
-
-          const span = 6.8;
-          const progress = (((elapsed * bd.speed + bd.phase * 0.9) % span) + span) % span;
-          const xPos = (progress - span * 0.5) * bd.dir;
-          const yPos =
-            bd.baseY +
-            Math.sin(elapsed * 1.1 + bd.phase) * 0.22 +
-            (progress / span) * 0.45;
-          const flap = prefersReducedMotion
-            ? 0.2
-            : Math.sin(elapsed * 7.5 + bd.phase * 1.9) * 0.62;
-
-          bd.root.position.set(xPos, yPos, bd.z);
-          bd.root.rotation.set(
-            0.22,
-            bd.dir > 0 ? -0.35 : Math.PI + 0.35,
-            Math.sin(elapsed * 1.2 + bd.phase) * 0.08,
-          );
-          bd.lw.rotation.z = flap;
-          bd.rw.rotation.z = -flap;
         }
 
         renderer.render(scene, camera);
@@ -1318,6 +1413,7 @@ export const MentalCanvas3D = forwardRef<MentalCanvas3DHandle, MentalCanvas3DPro
         disposed = true;
         cancelAnimationFrame(frameId);
         clearTimeout(frameId);
+        window.removeEventListener('scroll', handleWindowScroll);
         window.removeEventListener('pointermove', handlePointerMove);
         window.removeEventListener('resize', handleResize);
         resizeObserver?.disconnect();
@@ -1372,7 +1468,7 @@ export const MentalCanvas3D = forwardRef<MentalCanvas3DHandle, MentalCanvas3DPro
       }
     }, [skyColorHex]);
 
-    // 3. Sync Elements (Meshes & Textures) incrementally
+    // 3. Sync Elements
     useEffect(() => {
       const st = threeStateRef.current;
       if (!st) return;
@@ -1395,6 +1491,84 @@ export const MentalCanvas3D = forwardRef<MentalCanvas3DHandle, MentalCanvas3DPro
 
       let cancelled = false;
       const timerIds: number[] = [];
+      const isMobileViewport =
+        typeof window !== 'undefined' && window.innerWidth < 768;
+      const rawCapDim = Math.min(
+        isMobileViewport ? 1376 : 1800,
+        st.maxTexDim || 2048,
+      );
+
+      const loadImageAttempt = (el: CanvasElement): Promise<{ img: HTMLImageElement; forceRaw: boolean; revokeUrl?: string }> =>
+        new Promise((resolve, reject) => {
+          const img = new Image();
+          img.crossOrigin = 'anonymous';
+          img.decoding = 'async';
+          let settled = false;
+          const finish = (res: { img: HTMLImageElement; forceRaw: boolean; revokeUrl?: string }) => {
+            if (settled) return;
+            settled = true;
+            window.clearTimeout(timeoutTid);
+            resolve(res);
+          };
+          const fail = (err: Error) => {
+            if (settled) return;
+            settled = true;
+            window.clearTimeout(timeoutTid);
+            reject(err);
+          };
+          const timeoutTid = window.setTimeout(() => {
+            fail(new Error(`Timeout loading ${el.url}`));
+          }, 9000);
+          timerIds.push(timeoutTid);
+
+          img.onload = () => {
+            if (typeof img.decode === 'function') {
+              const decodeTimeout = new Promise<void>((r) => {
+                const tid = window.setTimeout(r, 1200);
+                timerIds.push(tid);
+              });
+              Promise.race([img.decode().catch(() => undefined), decodeTimeout]).finally(() =>
+                finish({ img, forceRaw: false }),
+              );
+            } else {
+              finish({ img, forceRaw: false });
+            }
+          };
+          img.onerror = () => {
+            const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+            const abortTid = window.setTimeout(() => ctrl?.abort(), 8000);
+            timerIds.push(abortTid);
+            // Browser HTTP cache may hold a non-CORS copy from Admin; try CORS fetch to recover pixel access cleanly
+            fetch(el.url, { mode: 'cors', signal: ctrl?.signal })
+              .then((res) => {
+                if (!res.ok) throw new Error(`HTTP ${res.status}`);
+                return res.blob();
+              })
+              .then((blob) => {
+                const objUrl = URL.createObjectURL(blob);
+                const corsImg = new Image();
+                corsImg.decoding = 'async';
+                corsImg.onload = () => finish({ img: corsImg, forceRaw: false, revokeUrl: objUrl });
+                corsImg.onerror = () => {
+                  URL.revokeObjectURL(objUrl);
+                  fail(new Error(`Failed decoding blob ${el.url}`));
+                };
+                corsImg.src = objUrl;
+              })
+              .catch(() => {
+                // Final fallback without crossOrigin for third-party CDNs lacking CORS headers
+                const fallbackImg = new Image();
+                fallbackImg.decoding = 'async';
+                fallbackImg.onload = () => finish({ img: fallbackImg, forceRaw: true });
+                fallbackImg.onerror = () => fail(new Error(`Failed loading ${el.url}`));
+                fallbackImg.src = el.url;
+              })
+              .finally(() => {
+                window.clearTimeout(abortTid);
+              });
+          };
+          img.src = el.url;
+        });
 
       const loadOrReuseTexture = (el: CanvasElement, cacheKey: string) => {
         const cached = st.textureCache.get(cacheKey);
@@ -1403,63 +1577,85 @@ export const MentalCanvas3D = forwardRef<MentalCanvas3DHandle, MentalCanvas3DPro
         const existing = st.inFlightTextures.get(cacheKey);
         if (existing) return existing;
 
-        const promise = new Promise<CachedTextureEntry>((resolve, reject) => {
-          const runProcessing = (img: HTMLImageElement, forceRaw = false) => {
-            window.setTimeout(() => {
-              if (!threeStateRef.current) {
-                reject(new Error('disposed'));
-                return;
-              }
-              try {
-                const entry = forceRaw
-                  ? (() => {
-                      const tex = new THREE.Texture(img);
-                      tex.colorSpace = THREE.SRGBColorSpace;
-                      tex.needsUpdate = true;
-                      return {
-                        texture: tex,
-                        aspect: (img.naturalWidth || 512) / Math.max(1, img.naturalHeight || 512),
-                      };
-                    })()
-                  : buildProcessedTexture(
-                      img,
-                      el.removeWhiteBg,
-                      Boolean(el.centerWindow),
-                      st.maxAnisotropy,
-                      st.maxTexDim,
-                    );
-                st.textureCache.set(cacheKey, entry);
-                st.inFlightTextures.delete(cacheKey);
-                resolve(entry);
-              } catch (err) {
-                st.inFlightTextures.delete(cacheKey);
-                reject(err);
-              }
-            }, 0);
-          };
-
-          const img = new Image();
-          img.crossOrigin = 'anonymous';
-          img.decoding = 'async';
-          img.onload = () => {
-            if (typeof img.decode === 'function') {
-              img.decode().catch(() => undefined).finally(() => runProcessing(img));
-            } else {
-              runProcessing(img);
+        const promise = (async (): Promise<CachedTextureEntry> => {
+          let lastErr: unknown;
+          for (let attempt = 0; attempt < 2; attempt++) {
+            if (cancelled || !threeStateRef.current) {
+              throw new Error('disposed');
             }
-          };
-          img.onerror = () => {
-            // Retry without crossOrigin for external CDN URLs lacking CORS headers
-            const fallbackImg = new Image();
-            fallbackImg.decoding = 'async';
-            fallbackImg.onload = () => runProcessing(fallbackImg, true);
-            fallbackImg.onerror = () => {
-              st.inFlightTextures.delete(cacheKey);
-              reject(new Error(`Failed loading ${el.url}`));
-            };
-            fallbackImg.src = el.url;
-          };
-          img.src = el.url;
+            if (attempt > 0) {
+              await new Promise<void>((res) => {
+                const tid = window.setTimeout(res, 650);
+                timerIds.push(tid);
+              });
+              if (cancelled || !threeStateRef.current) {
+                throw new Error('disposed');
+              }
+            }
+            try {
+              const { img, forceRaw, revokeUrl } = await loadImageAttempt(el);
+              try {
+                // Brief yield if touch scroll just occurred so decode never drops frames
+                const msSinceScroll = performance.now() - lastScrollTsRef.current;
+                const deferMs = msSinceScroll < 100 ? 45 : 8;
+                const entry = await new Promise<CachedTextureEntry>((resolve, reject) => {
+                  const tid = window.setTimeout(() => {
+                    if (cancelled || !threeStateRef.current) {
+                      reject(new Error('disposed'));
+                      return;
+                    }
+                    try {
+                      if (forceRaw) {
+                        const nw = img.naturalWidth || 512;
+                        const nh = img.naturalHeight || 512;
+                        const asp = nw / Math.max(1, nh);
+                        if (Math.max(nw, nh) > rawCapDim) {
+                          const sc = rawCapDim / Math.max(nw, nh);
+                          const c = document.createElement('canvas');
+                          c.width = Math.max(2, Math.round(nw * sc));
+                          c.height = Math.max(2, Math.round(nh * sc));
+                          const cx = c.getContext('2d');
+                          if (cx) {
+                            cx.drawImage(img, 0, 0, c.width, c.height);
+                            const tex = new THREE.CanvasTexture(c);
+                            tex.colorSpace = THREE.SRGBColorSpace;
+                            tex.needsUpdate = true;
+                            resolve({ texture: tex, aspect: asp });
+                            return;
+                          }
+                        }
+                        const tex = new THREE.Texture(img);
+                        tex.colorSpace = THREE.SRGBColorSpace;
+                        tex.needsUpdate = true;
+                        resolve({ texture: tex, aspect: asp });
+                        return;
+                      }
+                      const processed = buildProcessedTexture(
+                        img,
+                        el.removeWhiteBg,
+                        Boolean(el.centerWindow),
+                        st.maxAnisotropy,
+                        st.maxTexDim,
+                      );
+                      resolve(processed);
+                    } catch (err) {
+                      reject(err);
+                    }
+                  }, deferMs);
+                  timerIds.push(tid);
+                });
+                st.textureCache.set(cacheKey, entry);
+                return entry;
+              } finally {
+                if (revokeUrl) URL.revokeObjectURL(revokeUrl);
+              }
+            } catch (err) {
+              lastErr = err;
+            }
+          }
+          throw lastErr instanceof Error ? lastErr : new Error(`Failed loading ${el.url}`);
+        })().finally(() => {
+          st.inFlightTextures.delete(cacheKey);
         });
 
         st.inFlightTextures.set(cacheKey, promise);
@@ -1471,7 +1667,13 @@ export const MentalCanvas3D = forwardRef<MentalCanvas3DHandle, MentalCanvas3DPro
         (a, b) => a.z - b.z || a.sortOrder - b.sortOrder,
       );
 
-      const pendingLoads: Array<{ el: CanvasElement; mesh: THREE.Mesh; cacheKey: string }> = [];
+      interface PendingLoadItem {
+        el: CanvasElement;
+        mesh: THREE.Mesh;
+        cacheKey: string;
+        started: boolean;
+      }
+      const pendingLoads: PendingLoadItem[] = [];
 
       sortedByZ.forEach((el, idx) => {
         let mesh = st.meshMap.get(el.id);
@@ -1510,55 +1712,125 @@ export const MentalCanvas3D = forwardRef<MentalCanvas3DHandle, MentalCanvas3DPro
         } else {
           mat.map = null;
           mesh.visible = false;
-          pendingLoads.push({ el, mesh, cacheKey });
+          pendingLoads.push({ el, mesh, cacheKey, started: false });
         }
       });
 
-      // Load Scene 1 (with couple subject prioritized FIRST) immediately, then stagger deeper scenes
-      pendingLoads.sort((a, b) => {
-        if (a.el.chapterIndex !== b.el.chapterIndex) {
-          return a.el.chapterIndex - b.el.chapterIndex;
-        }
-        const aCouple = a.el.id.includes('couple') || /pengantin/i.test(a.el.label) ? 0 : 1;
-        const bCouple = b.el.id.includes('couple') || /pengantin/i.test(b.el.label) ? 0 : 1;
-        return aCouple - bCouple;
-      });
-
-      const attachTexture = (item: { el: CanvasElement; mesh: THREE.Mesh; cacheKey: string }) => {
-        loadOrReuseTexture(item.el, item.cacheKey)
-          .then((entry) => {
-            if (cancelled || !threeStateRef.current) return;
-            if (item.mesh.userData.textureKey === item.cacheKey) {
-              const m = item.mesh.material as THREE.MeshBasicMaterial;
-              m.map = entry.texture;
-              m.needsUpdate = true;
-              item.mesh.userData.aspect = entry.aspect;
-              item.mesh.visible = item.el.visible;
-            }
-          })
-          .catch(() => {
-            // Ignore failed or superseded image load
-          });
+      const priorityRank = (el: CanvasElement) => {
+        if (el.id.includes('couple') || /pengantin/i.test(el.label)) return 0;
+        if (isBackdropElement(el)) return 1;
+        return 2;
       };
 
-      const scene1Items = pendingLoads.filter((item) => item.el.chapterIndex === 0);
-      const laterItems = pendingLoads.filter((item) => item.el.chapterIndex > 0);
+      const maxWorkers = isMobileViewport ? 3 : 4;
+      let activeWorkers = 0;
+      let pumpScheduled = false;
 
-      scene1Items.forEach(attachTexture);
-
-      laterItems.forEach((item, idx) => {
-        const delayMs = Math.min(900, 140 + item.el.chapterIndex * 110 + idx * 18);
-        const id = window.setTimeout(() => {
-          if (!cancelled) attachTexture(item);
+      const schedulePump = (delayMs = 16) => {
+        if (cancelled || pumpScheduled) return;
+        pumpScheduled = true;
+        const tid = window.setTimeout(() => {
+          pumpScheduled = false;
+          pumpQueue();
         }, delayMs);
-        timerIds.push(id);
-      });
+        timerIds.push(tid);
+      };
+
+      const attachTextureToMesh = (item: PendingLoadItem, entry: CachedTextureEntry) => {
+        if (item.mesh.userData.textureKey === item.cacheKey) {
+          const m = item.mesh.material as THREE.MeshBasicMaterial;
+          m.map = entry.texture;
+          m.needsUpdate = true;
+          item.mesh.userData.aspect = entry.aspect;
+          item.mesh.visible = item.el.visible;
+        }
+      };
+
+      const pumpQueue = (): void => {
+        if (cancelled || !threeStateRef.current) return;
+
+        // Always attach any item whose texture was ALREADY cached by an earlier scene (instant, 0 workers used!)
+        for (let i = 0; i < pendingLoads.length; i++) {
+          const item = pendingLoads[i];
+          if (item.started) continue;
+          const hit = st.textureCache.get(item.cacheKey);
+          if (hit) {
+            item.started = true;
+            attachTextureToMesh(item, hit);
+          }
+        }
+
+        const isGuestBeforeGate = mode === 'guest' && !gateOpenedRef.current;
+        const curChap = activeChapterRef.current;
+
+        const unstarted = pendingLoads.filter((item) => !item.started);
+        if (unstarted.length === 0) return;
+
+        // Before gate opens, finish Scene 1 first without competition; once Scene 1 is queued/loaded, warm Scenes 2-6 gently
+        const scene1Pending = isGuestBeforeGate
+          ? unstarted.some((item) => item.el.chapterIndex === 0)
+          : false;
+
+        const candidates = scene1Pending
+          ? unstarted.filter((item) => item.el.chapterIndex === 0)
+          : unstarted;
+
+        // Dynamically prioritize active chapter -> next/prev chapter -> remaining chapters (backdrop & couple first!)
+        candidates.sort((a, b) => {
+          const da = Math.abs(a.el.chapterIndex - curChap);
+          const db = Math.abs(b.el.chapterIndex - curChap);
+          if (da !== db) return da - db;
+          if (a.el.chapterIndex !== b.el.chapterIndex) {
+            return b.el.chapterIndex - a.el.chapterIndex;
+          }
+          const pa = priorityRank(a.el);
+          const pb = priorityRank(b.el);
+          if (pa !== pb) return pa - pb;
+          return a.el.sortOrder - b.el.sortOrder;
+        });
+
+        // While reading the cover gate after Scene 1 finished, warm Scenes 2-6 1 at a time gently; otherwise full bounded concurrency
+        const allowedWorkers = isGuestBeforeGate && !scene1Pending ? 1 : maxWorkers;
+
+        while (activeWorkers < allowedWorkers && candidates.length > 0) {
+          const next = candidates.shift()!;
+          next.started = true;
+          activeWorkers += 1;
+
+          loadOrReuseTexture(next.el, next.cacheKey)
+            .then((entry) => {
+              if (cancelled || !threeStateRef.current) return;
+              attachTextureToMesh(next, entry);
+              // Immediately propagate newly cached texture to any sibling scenes reusing the same image URL
+              for (let i = 0; i < pendingLoads.length; i++) {
+                const sibling = pendingLoads[i];
+                if (!sibling.started && sibling.cacheKey === next.cacheKey) {
+                  sibling.started = true;
+                  attachTextureToMesh(sibling, entry);
+                }
+              }
+            })
+            .catch(() => {
+              // Ignored after retries & timeout so queue never blocks remaining scenes
+            })
+            .finally(() => {
+              activeWorkers = Math.max(0, activeWorkers - 1);
+              if (!cancelled) {
+                schedulePump(16);
+              }
+            });
+        }
+      };
+
+      pumpQueueRef.current = () => pumpQueue();
+      pumpQueue();
 
       return () => {
         cancelled = true;
+        pumpQueueRef.current = null;
         timerIds.forEach((id) => window.clearTimeout(id));
       };
-    }, [elements]);
+    }, [elements, mode]);
 
     // 4. Sync TransformControls attachment & gizmo mode in Editor
     useEffect(() => {

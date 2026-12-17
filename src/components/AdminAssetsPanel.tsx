@@ -301,6 +301,8 @@ export function AdminAssetsPanel({
                     <img
                       src={slot.url}
                       alt={slot.label}
+                      loading="lazy"
+                      decoding="async"
                       referrerPolicy="no-referrer"
                       className="max-w-full max-h-full object-contain"
                     />
@@ -470,6 +472,8 @@ export function AdminAssetsPanel({
                 <img
                   src={asset.url}
                   alt={asset.name}
+                  loading="lazy"
+                  decoding="async"
                   referrerPolicy="no-referrer"
                   className="max-w-full max-h-full object-contain rounded-lg"
                 />
@@ -560,6 +564,8 @@ export function AdminAssetsPanel({
                       <img
                         src={asset.url}
                         alt={asset.name}
+                        loading="lazy"
+                        decoding="async"
                         referrerPolicy="no-referrer"
                         className="max-w-full max-h-full object-contain"
                       />

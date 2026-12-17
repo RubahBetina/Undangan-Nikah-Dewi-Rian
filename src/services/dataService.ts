@@ -6,7 +6,12 @@ import {
   DEFAULT_SETTINGS,
   DEFAULT_WISHES,
 } from '../data/defaultSeed.ts';
-import { isSupabaseConfigured, supabase } from '../lib/supabase.ts';
+import {
+  isSupabaseConfigured,
+  supabase,
+  supabaseAnonKey,
+  supabaseUrl,
+} from '../lib/supabase.ts';
 import { mergeTypography } from '../lib/typography.ts';
 import type {
   AdminUser,
@@ -21,7 +26,7 @@ import type {
   WishEntry,
 } from '../types/wedding.ts';
 
-const BUNDLE_CACHE_KEY = 'atelier_fleur_bundle_cache_v1';
+const BUNDLE_CACHE_KEY = 'atelier_fleur_bundle_cache_v2';
 
 function readCachedBundle(): InvitationBundle | null {
   if (typeof window === 'undefined') return null;
@@ -54,11 +59,14 @@ async function apiJson<T>(url: string, options?: RequestInit): Promise<T> {
     },
     ...options,
   });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    if ((res.status === 404 || res.status === 405) && !isSupabaseConfigured) {
+  const contentType = (res.headers.get('content-type') || '').toLowerCase();
+  const data = contentType.includes('application/json')
+    ? await res.json().catch(() => ({}))
+    : {};
+  if (!res.ok || !contentType.includes('application/json')) {
+    if ((res.status === 404 || res.status === 405 || !contentType.includes('application/json')) && !isSupabaseConfigured) {
       throw new Error(
-        'Backend API tidak tersedia di hosting statis. Pastikan VITE_SUPABASE_URL dan VITE_SUPABASE_ANON_KEY sudah diisi di Environment Variables Vercel.',
+        'Koneksi Supabase belum aktif di hosting ini. Pastikan VITE_SUPABASE_URL dan VITE_SUPABASE_ANON_KEY sudah diisi di Environment Variables Vercel lalu redeploy.',
       );
     }
     throw new Error((data as { error?: string }).error || 'Permintaan gagal diproses.');
@@ -105,6 +113,39 @@ function isMissingTableOrBucketError(err: unknown): boolean {
   );
 }
 
+function isJwtAuthError(err: unknown): boolean {
+  if (!err) return false;
+  const code =
+    typeof (err as { code?: unknown }).code === 'string'
+      ? (err as { code: string }).code
+      : '';
+  const msg =
+    err instanceof Error
+      ? err.message
+      : typeof (err as { message?: unknown }).message === 'string'
+        ? (err as { message: string }).message
+        : String(err);
+  return code === 'PGRST301' || /jwt expired|invalid jwt|jws|unauthorized/i.test(msg);
+}
+
+async function fetchSupabaseRestAnon<T>(pathWithQuery: string): Promise<T> {
+  if (!supabaseUrl || !supabaseAnonKey) {
+    throw new Error('Konfigurasi Supabase belum lengkap.');
+  }
+  const res = await fetch(`${supabaseUrl}/rest/v1/${pathWithQuery}`, {
+    headers: {
+      apikey: supabaseAnonKey,
+      Authorization: `Bearer ${supabaseAnonKey}`,
+      Accept: 'application/json',
+    },
+  });
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    throw new Error(errText || `Gagal membaca Supabase (${res.status}).`);
+  }
+  return (await res.json()) as T;
+}
+
 /**
  * Downscales huge uploaded raster images (>1600px or >600KB) cleanly before storage upload,
  * preserving full alpha transparency via WebP so mobile guests load crisp images fast.
@@ -115,8 +156,8 @@ async function optimizeImageForUpload(file: File): Promise<File> {
   if (type === 'image/svg+xml' || type === 'image/gif' || !type.startsWith('image/')) {
     return file;
   }
-  const maxBytesBeforeCompress = 2.2 * 1024 * 1024;
-  const maxDim = 2048;
+  const maxBytesBeforeCompress = 450 * 1024;
+  const maxDim = 1400;
 
   try {
     const objectUrl = URL.createObjectURL(file);
@@ -544,7 +585,12 @@ export const dataService = {
   async getInvitationBundle(): Promise<InvitationBundle> {
     if (supabase) {
       const [settingsRes, elementsRes, stopsRes, wishesRes] = await Promise.all([
-        supabase.from('wedding_settings').select('*').eq('id', 1).maybeSingle(),
+        supabase
+          .from('wedding_settings')
+          .select('*')
+          .order('id', { ascending: true })
+          .limit(1)
+          .maybeSingle(),
         supabase.from('canvas_elements').select('*').order('sort_order', { ascending: true }),
         supabase.from('camera_stops').select('*').order('chapter_index', { ascending: true }),
         supabase.from('wishes').select('*').order('created_at', { ascending: false }),
@@ -559,24 +605,60 @@ export const dataService = {
         return apiJson<InvitationBundle>('/api/invitation');
       }
 
+      let settingsRow = settingsRes.data as Record<string, unknown> | null;
+      let elementRows = elementsRes.data as Array<Record<string, unknown>> | null;
+      let stopRows = stopsRes.data as Array<Record<string, unknown>> | null;
+      let wishRows = wishesRes.data as Array<Record<string, unknown>> | null;
+
+      // If a stale/expired admin JWT in localStorage caused public read failure, retry cleanly as anon
+      if (
+        isJwtAuthError(settingsRes.error) ||
+        isJwtAuthError(elementsRes.error) ||
+        isJwtAuthError(stopsRes.error) ||
+        isJwtAuthError(wishesRes.error)
+      ) {
+        const [anonSettings, anonElements, anonStops, anonWishes] = await Promise.all([
+          fetchSupabaseRestAnon<Array<Record<string, unknown>>>(
+            'wedding_settings?select=*&order=id.asc&limit=1',
+          ),
+          fetchSupabaseRestAnon<Array<Record<string, unknown>>>(
+            'canvas_elements?select=*&order=sort_order.asc',
+          ),
+          fetchSupabaseRestAnon<Array<Record<string, unknown>>>(
+            'camera_stops?select=*&order=chapter_index.asc',
+          ),
+          fetchSupabaseRestAnon<Array<Record<string, unknown>>>(
+            'wishes?select=*&order=created_at.desc',
+          ),
+        ]);
+        settingsRow = anonSettings[0] ?? null;
+        elementRows = anonElements;
+        stopRows = anonStops;
+        wishRows = anonWishes;
+      } else if (settingsRes.error || elementsRes.error || stopsRes.error || wishesRes.error) {
+        const firstErr =
+          settingsRes.error || elementsRes.error || stopsRes.error || wishesRes.error;
+        throw new Error(firstErr?.message || 'Gagal memuat data undangan dari Supabase.');
+      }
+
       const sceneConfig =
-        (settingsRes.data?.scene_config as Record<string, unknown> | null) || null;
+        (settingsRow?.scene_config as Record<string, unknown> | null) || null;
       const wishesAlreadySeeded = Boolean(sceneConfig?.wishesSeeded);
 
-      const settings = settingsRes.data
-        ? mapSettingsFromDb(settingsRes.data)
+      const settings = settingsRow
+        ? mapSettingsFromDb(settingsRow)
         : DEFAULT_SETTINGS;
       const elements =
-        elementsRes.data && elementsRes.data.length > 0
-          ? elementsRes.data.map(mapElementFromDb)
+        elementRows && elementRows.length > 0
+          ? elementRows.map(mapElementFromDb)
           : DEFAULT_ELEMENTS;
       const cameraStops =
-        stopsRes.data && stopsRes.data.length > 0
-          ? stopsRes.data.map(mapCameraStopFromDb)
+        stopRows && stopRows.length > 0
+          ? stopRows.map(mapCameraStopFromDb)
           : DEFAULT_CAMERA_STOPS;
       const wishes: WishEntry[] =
-        wishesRes.data && wishesRes.data.length > 0
-          ? wishesRes.data.map((w) => ({
+        wishRows && wishRows.length > 0
+          ? wishRows.map((w) => ({
               id: String(w.id),
               guestName: String(w.guest_name),
               message: String(w.message),
@@ -587,7 +669,10 @@ export const dataService = {
             : DEFAULT_WISHES;
 
       const bundle = { settings, elements, cameraStops, wishes };
-      writeCachedBundle(bundle);
+      // Only cache real persisted DB data so default templates never pollute local cache
+      if (settingsRow) {
+        writeCachedBundle(bundle);
+      }
       return bundle;
     }
     const bundle = await apiJson<InvitationBundle>('/api/invitation');
@@ -722,6 +807,61 @@ export const dataService = {
     const res = await adminApiJson<{ settings: WeddingSettings }>('/api/admin/settings', {
       method: 'PUT',
       body: JSON.stringify(settings),
+    });
+    const cached = readCachedBundle();
+    if (cached) {
+      writeCachedBundle({ ...cached, settings: res.settings });
+    }
+    return res.settings;
+  },
+
+  async patchSceneConfig(
+    patch: Record<string, unknown>,
+    fallbackSettings: WeddingSettings,
+  ): Promise<WeddingSettings> {
+    if (supabase) {
+      const { data: existing, error: readErr } = await supabase
+        .from('wedding_settings')
+        .select('*')
+        .order('id', { ascending: true })
+        .limit(1)
+        .maybeSingle();
+
+      if (readErr && isMissingTableOrBucketError(readErr)) {
+        return this.updateSettings({ ...fallbackSettings, ...patch });
+      }
+      if (readErr) {
+        throw new Error(readErr.message || 'Gagal membaca pengaturan saat ini.');
+      }
+
+      if (existing) {
+        const existingCfg =
+          (existing.scene_config as Record<string, unknown> | null) || {};
+        const { data: updated, error: updateErr } = await supabase
+          .from('wedding_settings')
+          .update({
+            scene_config: { ...existingCfg, ...patch },
+          })
+          .eq('id', existing.id)
+          .select('*')
+          .single();
+        if (updateErr || !updated) {
+          throw new Error(updateErr?.message || 'Gagal memperbarui pengaturan.');
+        }
+        const mapped = mapSettingsFromDb(updated);
+        const cached = readCachedBundle();
+        if (cached) {
+          writeCachedBundle({ ...cached, settings: mapped });
+        }
+        return mapped;
+      }
+
+      return this.updateSettings({ ...fallbackSettings, ...patch });
+    }
+
+    const res = await adminApiJson<{ settings: WeddingSettings }>('/api/admin/settings', {
+      method: 'PUT',
+      body: JSON.stringify(patch),
     });
     const cached = readCachedBundle();
     if (cached) {
@@ -1050,17 +1190,13 @@ export const dataService = {
             wishRows = insertedWishes.data;
           }
 
-          if (settingsRes.data) {
+          if (settingsRes.data && !settingsRes.error) {
             await supabase
               .from('wedding_settings')
               .update({
                 scene_config: { ...(sceneCfg || {}), wishesSeeded: true },
               })
-              .eq('id', 1);
-          } else {
-            await supabase
-              .from('wedding_settings')
-              .upsert(mapSettingsToDb(DEFAULT_SETTINGS), { onConflict: 'id' });
+              .eq('id', settingsRes.data.id ?? 1);
           }
         } catch {
           // Non-fatal fallback

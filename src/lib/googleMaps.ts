@@ -41,12 +41,19 @@ export function isRawCoordinateMapsUrl(rawUrl: string): boolean {
     if (/^-?\d{1,2}(?:\.\d+)?\s*,\s*-?\d{1,3}(?:\.\d+)?$/.test(q.trim())) {
       return true;
     }
-    if (/^\/maps\/place\/-?\d{1,2}(?:\.\d+)?,-?\d{1,3}(?:\.\d+)?/i.test(parsed.pathname)) {
+    if (
+      /^\/maps\/(?:place|search)\/-?\d{1,2}(?:\.\d+)?,-?\d{1,3}(?:\.\d+)?/i.test(
+        parsed.pathname,
+      )
+    ) {
+      return true;
+    }
+    if (/^\/maps\/@-?\d{1,2}(?:\.\d+)?,-?\d{1,3}(?:\.\d+)?/i.test(parsed.pathname)) {
       return true;
     }
     return false;
   } catch {
-    return false;
+    return /^-?\d{1,2}(?:\.\d+)?\s*[,;\s]\s*-?\d{1,3}(?:\.\d+)?$/.test(clean);
   }
 }
 
@@ -72,7 +79,7 @@ export function parseCoordsFromGoogleMapsInput(rawInput: string): ParsedCoordina
   const candidates = [trimmed, safeDecode(trimmed)];
 
   for (const text of candidates) {
-    // 2. Exact Google Maps place pin coordinates (!3dLAT!4dLNG) — most accurate in /place/ URLs
+    // 2. Exact Google Maps place pin coordinates (!3dLAT!4dLNG)
     const dataPinMatches = [...text.matchAll(/!3d(-?\d{1,2}(?:\.\d+)?)!4d(-?\d{1,3}(?:\.\d+)?)/g)];
     if (dataPinMatches.length > 0) {
       const last = dataPinMatches[dataPinMatches.length - 1];
@@ -168,8 +175,8 @@ export async function resolveGoogleMapsUrlCoords(
 
 /**
  * Returns the primary "Buka Google Maps" URL.
- * Preserves any real Google Maps place/share URL pasted by the admin (e.g. maps.app.goo.gl or /maps/place/...)
- * so the shared place name, photos, and landmarks remain visible instead of stripping to bare coordinates.
+ * Always prioritizes any real Google Maps place/share URL pasted by the admin (e.g. maps.app.goo.gl or /maps/place/...)
+ * and NEVER directs guests to bare latitude/longitude coordinates.
  */
 export function buildGoogleMapsDirectionsUrl(options: {
   venueName?: string;
@@ -179,9 +186,9 @@ export function buildGoogleMapsDirectionsUrl(options: {
   placeId?: string;
   fallbackUrl?: string;
 }): string {
-  const { venueName, address, lat, lng, placeId, fallbackUrl } = options;
+  const { venueName, address, placeId, fallbackUrl } = options;
 
-  // 1. Preserve explicit Google Maps place/share URL (maps.app.goo.gl, /maps/place/..., etc.)
+  // 1. Preserve explicit Google Maps place/share URL (maps.app.goo.gl, /maps/place/Nama+Tempat, etc.)
   const cleanUrl = extractGoogleMapsUrlFromText(fallbackUrl || '');
   if (
     cleanUrl &&
@@ -191,21 +198,12 @@ export function buildGoogleMapsDirectionsUrl(options: {
     return cleanUrl;
   }
 
-  // 2. Explicit coordinates when no named place URL was shared
-  if (typeof lat === 'number' && typeof lng === 'number' && isValidLatLng(lat, lng)) {
-    const base = `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(`${lat},${lng}`)}`;
+  // 2. Fall back to venue name & full address search (never raw coordinates)
+  const query = [venueName, address].filter(Boolean).join(', ').trim();
+  if (query) {
+    const base = `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(query)}`;
     return placeId ? `${base}&query_place_id=${encodeURIComponent(placeId)}` : base;
   }
 
-  // 3. Fallback custom URL (e.g. raw coordinate query URL)
-  if (cleanUrl) {
-    return cleanUrl;
-  }
-
-  // 4. Text search fallback only when neither URL nor coords were provided
-  const query = [venueName, address].filter(Boolean).join(', ').trim();
-  if (query) {
-    return `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(query)}`;
-  }
   return 'https://www.google.com/maps';
 }
